@@ -40,7 +40,7 @@ ctx.llm.stream({ provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasonin
 git clone https://github.com/AzyshFotbnxe/dsh-joint-model-picker.git
 cd dsh-joint-model-picker
 
-# 1) 离线自测（不需要 DSH 在跑，28 项）
+# 1) 离线自测（不需要 DSH 在跑，30 项）
 node scripts/selftest.mjs
 
 # 2) 装进当前 profile（用绝对路径）
@@ -202,7 +202,7 @@ cp ~/.dsh/joint-model-picker/routes.json /somewhere/routes.json.bak
 scp -r old:/somewhere/dsh-joint-model-picker ./
 mkdir -p ~/.dsh/joint-model-picker
 scp old:/somewhere/routes.json.bak ~/.dsh/joint-model-picker/routes.json   # 可选
-node dsh-joint-model-picker/scripts/selftest.mjs                            # 28 项
+node dsh-joint-model-picker/scripts/selftest.mjs                            # 30 项
 # plugin_manager action=install_bundle target="$PWD/dsh-joint-model-picker"
 # 重启 DSH
 ```
@@ -215,7 +215,7 @@ node dsh-joint-model-picker/scripts/selftest.mjs                            # 28
 
 ## 自测覆盖了什么
 
-`scripts/selftest.mjs` 用一个按真实分发契约搭出来的迷你宿主跑 28 项：目录去重、档位并集、正常透传、越档降级 / 跳过、失败前换通道、冷却生效、全灭报错码、**可见后失败不拼接**、abort 终止、未知模型、`prepareCall` 返回 `{model, stream}`、显式 `efforts` 映射、`state.json` 往返、通道级增删禁用、`publish` 收窄并集、`channelPolicy` 的 `pin` / `alias` 落点、合并去重。
+`scripts/selftest.mjs` 用一个按真实分发契约搭出来的迷你宿主跑 30 项：目录去重、档位并集、正常透传、越档降级 / 跳过、失败前换通道、冷却生效、全灭报错码、**可见后失败不拼接**、abort 终止、未知模型、`prepareCall` 返回 `{model, stream}`、显式 `efforts` 映射、`state.json` 往返、通道级增删禁用、`publish` 收窄并集、`channelPolicy` 的 `pin` / `alias` 落点、合并去重。
 
 它断言的是「和 DSH 的契约」，不是「我的实现内部」——所以宿主升级后用 `node scripts/selftest.mjs` 就能知道要不要改。
 

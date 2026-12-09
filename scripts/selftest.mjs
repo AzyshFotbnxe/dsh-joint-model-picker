@@ -615,6 +615,46 @@ async function main() {
     assert.ok(ids.includes('low'), `the unpinned channel still publishes: ${ids.join(',')}`)
   })
 
+  await check('selfCheck: asks for room to think, then to answer', async () => {
+    // A reasoning channel spends the budget thinking before it says anything:
+    // a probe capped at 32 tokens comes back ok with empty text, which reads as
+    // a dead channel. The probe must budget for the thought plus the word.
+    let seen
+    channels.set('gamma', scripted({
+      models: [{ id: 'deepseek-v4.1-flash', name: 'Flash', efforts: ['off', 'high'] }],
+      behaviour: async function* (options) {
+        seen = options.maxTokens
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'pong' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }))
+    const router2 = await makeRouter({
+      routes: { 'deepseek-v4.1-flash': { chain: ['gamma/deepseek-v4.1-flash'] } },
+    })
+    const report = await router2.adapter.selfCheck({ model: 'deepseek-v4.1-flash' })
+    assert.equal(report.ok, true, 'the probe reports ok')
+    assert.equal(report.text, 'pong', 'the probe returns the model text')
+    assert.ok(seen >= 256, `the probe must budget for reasoning, saw maxTokens=${seen}`)
+  })
+
+  await check('selfCheck: an explicit budget is honoured', async () => {
+    let seen
+    channels.set('delta', scripted({
+      models: [{ id: 'deepseek-v4.1-flash', name: 'Flash', efforts: ['off', 'high'] }],
+      behaviour: async function* (options) {
+        seen = options.maxTokens
+        yield { type: 'text-delta', index: 0, text: 'pong' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }))
+    const router2 = await makeRouter({
+      routes: { 'deepseek-v4.1-flash': { chain: ['delta/deepseek-v4.1-flash'] } },
+    })
+    await router2.adapter.selfCheck({ model: 'deepseek-v4.1-flash', maxTokens: 64 })
+    assert.equal(seen, 64, 'a caller-supplied budget wins')
+  })
+
   const failed = results.filter(result => !result.ok)
   console.log(`\n${results.length - failed.length}/${results.length} checks passed`)
   if (failed.length > 0) process.exitCode = 1

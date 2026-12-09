@@ -478,7 +478,11 @@ export class RouterAdapter {
         provider: this.store.options.provider,
         model: canonical,
         ...options.effort === undefined ? {} : { reasoningEffort: options.effort },
-        maxTokens: 32,
+        // A reasoning model spends its budget thinking before it says anything:
+        // 32 tokens buys a finish chunk with no text at all. 512 leaves room for
+        // the thought plus the one word being asked for, and the probe still
+        // stops as soon as the model finishes on its own.
+        maxTokens: options.maxTokens ?? 512,
         messages: [{ role: 'user', content: [{ type: 'text', text: options.prompt ?? 'Reply with the single word: pong' }] }],
         signal: controller.signal,
       })) {
