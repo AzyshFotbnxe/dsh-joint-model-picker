@@ -1,0 +1,13 @@
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+
+# 本机运行态：路由表由宿主写入，不进仓库
+routes.json
+routes.json.bak-*
+state.json
+last-start.json
+probe.json
+*.bak-*
+_tools/

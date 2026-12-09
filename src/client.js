@@ -1,0 +1,1983 @@
+/**
+ * dsh-joint-model-picker — the in-app panel.
+ *
+ * Two entry points, registered as a pair the way the slot API wants them:
+ * a central panel (`main`) and its rail icon (`sidebar.panellist`). The icon
+ * opens the panel; without it a `main` registration is unreachable from the UI.
+ *
+ * This file is *only* presentation. It reads `GET /joint-model-picker/api/state` and
+ * writes through `/joint-model-picker/api/{chain,visibility,options,cooldown/*}` —
+ * the same endpoints `DASHBOARD_HTML` uses, mounted on the host webserver by
+ * `dashboard.mjs`. Nothing here recomputes routing, so the panel and the
+ * standalone page can never disagree about what the chain is.
+ *
+ * Constraints, all of them learned from the client bundle that already works on
+ * this machine (`dsh-xuanji/lib/client.js`):
+ *
+ * 1. Shipped as-is — no build step. `window.__ModuleLoader__.load` with a lazy
+ *    CJS factory, React taken from the browser module table.
+ * 2. No JSX, no template literals with backslashes: the whole document lives in
+ *    one file and a stray backtick would end it.
+ * 3. Styles injected once under `style[data-plugin="dsh-joint-model-picker"]`, so a
+ *    reload of the bundle replaces rather than stacks them.
+ * 4. `inject` lists only `slots`. Anything else (`configForms`, workspace,
+ *    locale) is probed at call time — a static dependency that is absent stops
+ *    the whole plugin from applying.
+ *
+ * Visual system (shared with the standalone page in `dashboard.mjs`):
+ * three surface levels — the page itself has no container, the control area is
+ * one flat surface card, a route card is surface + hairline + e1 shadow and
+ * only lifts to e2 on hover. Colours come from the host `--dsw-alias-*` tokens
+ * with literal fallbacks, because two of those names resolve to nothing in
+ * every shell this ships against.
+ *
+ * @module client.js
+ */
+
+window.__ModuleLoader__.load({
+  id: 'dsh-joint-model-picker',
+  factory: function (require) {
+    var React = require('react')
+    var h = React.createElement
+    var useState = React.useState
+    var useEffect = React.useEffect
+    var useMemo = React.useMemo
+    var useRef = React.useRef
+    var useCallback = React.useCallback
+
+    /** Slot key. Also the DOM data attribute and the rail-panel id. */
+    var PANEL_ID = 'joint-model-picker'
+    /** Prefix route path registered by `dashboard.mjs` — no trailing slash. */
+    var API_BASE = '/joint-model-picker'
+    /** Idle poll interval. The panel is a monitor, not a chat surface. */
+    var POLL_MS = 15000
+
+    /* ================================================================== *
+     * 纯函数（全部经 __internals 导出，便于离线探针直接跑，不用起浏览器）
+     * ================================================================== */
+
+    /**
+     * Move one chain member, keeping the rest in order.
+     *
+     * The panel renders `channels` in chain order, and the write endpoint
+     * replaces the *whole* chain, so a reorder is expressed as "the array the
+     * user now sees". Unknown keys are dropped by the server; here we only
+     * refuse to invent one.
+     *
+     * @param {string[]} keys - current chain, in order.
+     * @param {string} from - key being dragged.
+     * @param {string} to - key it is dropped onto.
+     * @returns {string[]|null} new chain, or null when the move is a no-op.
+     */
+    function reorder(keys, from, to) {
+      if (!Array.isArray(keys)) return null
+      if (typeof from !== 'string' || typeof to !== 'string') return null
+      if (from === to) return null
+      var at = keys.indexOf(from)
+      var target = keys.indexOf(to)
+      if (at === -1 || target === -1) return null
+      var next = keys.slice()
+      next.splice(at, 1)
+      next.splice(target, 0, from)
+      return next
+    }
+
+    /**
+     * Effort ids as the panel prints them.
+     *
+     * An empty list is *unknown*, not "supports nothing": the adapter treats
+     * `efforts: []` as "not declared yet" precisely so a chain whose channels
+     * all report empty is not silently pruned to nothing. Printing "档位未知"
+     * keeps that distinction visible instead of looking like a broken channel.
+     *
+     * @param {string[]|undefined} ids
+     * @returns {string}
+     */
+    function effortLabel(ids) {
+      if (!Array.isArray(ids) || ids.length === 0) return '档位未知'
+      return ids.join(' / ')
+    }
+
+    /**
+     * The three picker states, collapsed from the on-disk shape.
+     *
+     * `null` means "no filter at all"; `{ mode: 'keep' }` hides the listed
+     * models; anything else with a list hides everything *outside* the list.
+     *
+     * @param {object|null|undefined} picker - `options.picker`.
+     * @returns {'off'|'hide'|'keep'}
+     */
+    function pickerModeOf(picker) {
+      if (picker === null || picker === undefined) return 'off'
+      if (picker.mode === 'keep') return 'keep'
+      return 'hide'
+    }
+
+    /** One-line description of what the picker filter is doing right now. */
+    function pickerHint(picker) {
+      if (picker === null || picker === undefined) return '不过滤：picker 里能看到所有通道'
+      var list = Array.isArray(picker.list) ? picker.list : []
+      var always = Array.isArray(picker.alwaysVisible) ? picker.alwaysVisible : []
+      var tail = always.length > 0 ? '，常显 ' + always.length + ' 项' : ''
+      if (picker.mode === 'keep') return '模式 keep：隐藏列表内 ' + list.length + ' 项' + tail
+      return '模式 hide：只留列表内 ' + list.length + ' 项' + tail
+    }
+
+    /**
+     * Split routes into "the ones this panel exists for" and the rest.
+     *
+     * Hand-written rows (`source: 'file'`) come first: they are the chains a
+     * person actually composed, and auto-discovered rows can number in the
+     * hundreds. Within a group, cooling routes sink — a chain with a live head
+     * is what a reader is looking for.
+     */
+    function sortRoutes(routes) {
+      if (!Array.isArray(routes)) return []
+      var weight = function (route) {
+        var file = route.source === 'file' ? 0 : 1
+        var head = (route.channels || [])[0]
+        var cool = head && head.live === false ? 1 : 0
+        return file * 2 + cool
+      }
+      return routes.slice().sort(function (a, b) {
+        var d = weight(a) - weight(b)
+        if (d !== 0) return d
+        return String(a.id).localeCompare(String(b.id))
+      })
+    }
+
+    /** Filter routes by a free-text needle over id, name and channel keys. */
+    function filterRoutes(routes, needle) {
+      if (!Array.isArray(routes)) return []
+      var q = String(needle || '').trim().toLowerCase()
+      if (q === '') return routes
+      return routes.filter(function (route) {
+        if (String(route.id).toLowerCase().indexOf(q) !== -1) return true
+        if (String(route.name || '').toLowerCase().indexOf(q) !== -1) return true
+        return (route.channels || []).some(function (ch) {
+          return String(ch.key).toLowerCase().indexOf(q) !== -1
+        })
+      })
+    }
+
+    /** Total live / total channels, for the header line. */
+    function counts(routes) {
+      var live = 0
+      var total = 0
+      for (var i = 0; i < (routes || []).length; i += 1) {
+        var list = routes[i].channels || []
+        total += list.length
+        for (var j = 0; j < list.length; j += 1) if (list[j].live !== false) live += 1
+      }
+      return { routes: (routes || []).length, live: live, channels: total }
+    }
+
+    /**
+     * Channels currently parked in a cooldown, across every route.
+     *
+     * A fault *with* `retryInMs` is a live cooldown; a fault without one is a
+     * recorded failure on a channel that is already serving again, so it is
+     * deliberately not counted here.
+     */
+    function coolingCount(routes) {
+      var total = 0
+      for (var i = 0; i < (routes || []).length; i += 1) {
+        var list = routes[i].channels || []
+        for (var j = 0; j < list.length; j += 1) {
+          var fault = list[j].fault
+          if (fault && typeof fault.retryInMs === 'number' && fault.retryInMs > 0) total += 1
+        }
+      }
+      return total
+    }
+
+    /**
+     * Split the chain textarea into channel keys.
+     *
+     * Chains get pasted from `routes.json`, from logs and from probe output, so
+     * the separator is "anything that cannot appear inside a key": whitespace,
+     * commas, semicolons. Quotes and brackets are stripped rather than refused,
+     * because copying a JSON array is the most likely way a person fills this in.
+     *
+     * Deduplication happens *inside one chain only*. One channel serving many
+     * routes is normal, so nothing here looks at the rest of the table.
+     */
+    function parseChainText(text) {
+      var raw = String(text || '').split(/[\s,;]+/)
+      var out = []
+      for (var i = 0; i < raw.length; i += 1) {
+        var entry = raw[i].replace(/^["'\[\],]+|["'\[\],]+$/g, '').trim()
+        if (entry === '') continue
+        if (entry.indexOf('/') <= 0) continue
+        if (out.indexOf(entry) !== -1) continue
+        out.push(entry)
+      }
+      return out
+    }
+
+    /* ================================================================== *
+     * HTTP
+     * ================================================================== */
+
+    /**
+     * One call against the dashboard API.
+     *
+     * GET when `body` is omitted, POST otherwise. Errors are normalised to the
+     * server's `{ code, message }` shape so the panel can print the code the
+     * server chose (`LOOPBACK_ONLY` and `BAD_BODY` mean different things to a
+     * reader than a bare "request failed").
+     */
+    function api(path, body) {
+      var init = body === undefined
+        ? { headers: { accept: 'application/json' }, credentials: 'same-origin' }
+        : {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify(body || {}),
+          }
+      return fetch(API_BASE + path, init).then(function (res) {
+        return res.json().catch(function () { return {} }).then(function (data) {
+          if (!res.ok || data.ok === false) {
+            var code = data && data.error ? data.error.code : 'HTTP_' + res.status
+            var message = data && data.error ? data.error.message : ''
+            throw new Error(message ? code + ': ' + message : String(code))
+          }
+          return data
+        })
+      })
+    }
+
+    /* ================================================================== *
+     * 状态
+     * ================================================================== */
+
+    /**
+     * Read `/api/state`, keep it, and re-read when the panel is visible.
+     *
+     * `apply` returns the state embedded in every write response, so a toggle
+     * does not need a second round trip — the setter takes the whole envelope.
+     */
+    function useRouterState() {
+      var [state, setState] = useState(null)
+      var [error, setError] = useState(null)
+      var [loading, setLoading] = useState(true)
+      var alive = useRef(true)
+
+      var reload = useCallback(function () {
+        return api('/api/state')
+          .then(function (data) {
+            if (!alive.current) return data
+            setState(data)
+            setError(null)
+            return data
+          })
+          .catch(function (err) {
+            if (alive.current) setError(err.message)
+            return null
+          })
+          .then(function (data) {
+            if (alive.current) setLoading(false)
+            return data
+          })
+      }, [])
+
+      useEffect(function () {
+        alive.current = true
+        reload()
+        var timer = setInterval(function () { reload() }, POLL_MS)
+        return function () {
+          alive.current = false
+          clearInterval(timer)
+        }
+      }, [reload])
+
+      return { state: state, setState: setState, error: error, loading: loading, reload: reload }
+    }
+
+    /* ================================================================== *
+     * 小组件
+     * ================================================================== */
+
+    var S = {
+      panel: 'mr-panel',
+      page: 'mr-page',
+      hero: 'mr-hero',
+      mark: 'mr-mark',
+      heroText: 'mr-hero-text',
+      title: 'mr-title',
+      sub: 'mr-sub',
+      stats: 'mr-stats',
+      stat: 'mr-stat',
+      heroActions: 'mr-hero-actions',
+      spacer: 'mr-spacer',
+      controls: 'mr-controls',
+      cgroup: 'mr-cgroup',
+      ctitle: 'mr-ctitle',
+      crow: 'mr-crow',
+      seg: 'mr-seg',
+      segBtn: 'mr-segbtn',
+      chk: 'mr-chk',
+      search: 'mr-search',
+      toast: 'mr-toast',
+      routes: 'mr-routes',
+      route: 'mr-route',
+      rhead: 'mr-rhead',
+      id: 'mr-id',
+      ractions: 'mr-ractions',
+      rmeta: 'mr-rmeta',
+      metaTxt: 'mr-meta-txt',
+      chain: 'mr-chain',
+      ch: 'mr-ch',
+      idx: 'mr-idx',
+      chmain: 'mr-chmain',
+      key: 'mr-key',
+      eff: 'mr-eff',
+      chstate: 'mr-chstate',
+      chacts: 'mr-chacts',
+      addch: 'mr-addch',
+      foot: 'mr-foot',
+      empty: 'mr-empty',
+      skel: 'mr-skel',
+      err: 'mr-err',
+      form: 'mr-form',
+      formHead: 'mr-formhead',
+      formRow: 'mr-formrow',
+      field: 'mr-field',
+      flabel: 'mr-flabel',
+      input: 'mr-input',
+      textarea: 'mr-textarea',
+      pill: 'mr-pill',
+      btn: 'mr-btn',
+      metaBtn: 'mr-metabtn',
+      scrim: 'mr-scrim',
+      modal: 'mr-modal',
+      modalHead: 'mr-modalhead',
+      modalTitle: 'mr-modaltitle',
+      modalBody: 'mr-modalbody',
+      modalFoot: 'mr-modalfoot',
+      x: 'mr-x',
+      chip: 'mr-chip',
+      chipOn: 'mr-chip-on',
+      chipRow: 'mr-chiprow',
+      hint: 'mr-hint',
+      aliasRow: 'mr-aliasrow',
+      seg2: 'mr-seg2',
+      pick: 'mr-pick',
+      warnBox: 'mr-warnbox',
+    }
+
+    var TONE = {
+      good: 'mr-pill-good',
+      accent: 'mr-pill-accent',
+      warn: 'mr-pill-warn',
+      bad: 'mr-pill-bad',
+      muted: 'mr-pill-muted',
+    }
+
+    /**
+     * Inline glyphs. Stroke-only, `currentColor`, no external asset.
+     *
+     * The rail icon is the same "one line splitting into three" the sidebar
+     * shows; the hero mark reuses it so the panel and its entry point read as
+     * the same thing.
+     */
+    function Icon(props) {
+      var size = typeof props.size === 'number' ? props.size : 16
+      var name = props.name
+      var body = null
+      if (name === 'ladder') {
+        body = [
+          h('path', { key: 'a', d: 'M2.2 8h3.1' }),
+          h('circle', { key: 'b', cx: 6.4, cy: 8, r: 1.15 }),
+          h('path', { key: 'c', d: 'M7.6 8h1.5c1.05 0 1.6-.62 2.02-1.5.3-.63.62-1.05 1.28-1.05h1.4' }),
+          h('path', { key: 'd', d: 'M7.6 8h1.5c1.05 0 1.6.62 2.02 1.5.3.63.62 1.05 1.28 1.05h1.4' }),
+          h('path', { key: 'e', d: 'M7.6 8h6.2', opacity: 0.45 }),
+        ]
+      } else if (name === 'routes') {
+        body = [
+          h('rect', { key: 'a', x: 2, y: 3, width: 12, height: 3.2, rx: 1.1 }),
+          h('rect', { key: 'b', x: 2, y: 8.4, width: 12, height: 3.2, rx: 1.1, opacity: 0.6 }),
+          h('path', { key: 'c', d: 'M2 13.6h7', opacity: 0.35 }),
+        ]
+      } else if (name === 'search') {
+        body = [
+          h('circle', { key: 'a', cx: 7, cy: 7, r: 4.1 }),
+          h('path', { key: 'b', d: 'M10.2 10.2 13.6 13.6' }),
+        ]
+      } else if (name === 'alert') {
+        body = [
+          h('path', { key: 'a', d: 'M8 2.4 14.4 13.4H1.6z' }),
+          h('path', { key: 'b', d: 'M8 6.4v3.3' }),
+          h('path', { key: 'c', d: 'M8 11.5v.1' }),
+        ]
+      } else if (name === 'ok') {
+        body = [h('path', { key: 'a', d: 'M3.2 8.4 6.5 11.6 12.8 4.8' })]
+      } else {
+        body = [h('path', { key: 'a', d: 'M4 4l8 8M12 4l-8 8' })]
+      }
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.4,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        className: props.className || 'mr-ico',
+      }, body)
+    }
+
+    /**
+     * The one status pill. Tone is never the only cue: every pill carries a
+     * word, and the leading mark changes *shape* per tone (filled dot, hollow
+     * ring, diamond, dash) so a red/green reader still sees the difference.
+     */
+    function Pill(props) {
+      var tone = props.tone && TONE[props.tone] ? props.tone : 'muted'
+      return h('span', {
+        className: S.pill + ' ' + TONE[tone] + (props.mono === true ? ' mr-mono' : ''),
+        title: props.title,
+      },
+        props.icon === false ? null : h('span', { className: 'mr-pill-dot', 'aria-hidden': 'true' }),
+        h('span', { className: 'mr-pill-txt' }, props.children))
+    }
+
+    /** Three button levels: primary, secondary (default), ghost. Danger is ghost-only. */
+    function Button(props) {
+      var cls = S.btn
+      if (props.variant === 'primary') cls += ' mr-btn-primary'
+      else if (props.variant === 'ghost') cls += ' mr-btn-ghost'
+      if (props.danger === true) cls += ' mr-btn-danger'
+      if (props.mini === true) cls += ' mr-btn-mini'
+      return h('button', {
+        type: 'button',
+        className: cls,
+        disabled: props.disabled === true,
+        title: props.title,
+        onClick: props.onClick,
+      }, props.children)
+    }
+
+    /** A three-way segmented control; `onPick` receives the chosen value. */
+    function Segmented(props) {
+      return h('span', { className: S.seg, role: 'group', 'aria-label': props.label },
+        props.options.map(function (opt) {
+          var on = opt.value === props.value
+          return h('button', {
+            key: opt.value,
+            type: 'button',
+            className: S.segBtn + (on ? ' mr-on' : ''),
+            'aria-pressed': on ? 'true' : 'false',
+            title: opt.title,
+            onClick: function () { props.onPick(opt.value) },
+          }, opt.label)
+        }))
+    }
+
+    function Check(props) {
+      return h('label', { className: S.chk, title: props.title },
+        h('input', {
+          type: 'checkbox',
+          checked: props.checked === true,
+          onChange: function (ev) { props.onChange(ev.target.checked) },
+        }),
+        h('span', null, props.label))
+    }
+
+    function Field(props) {
+      return h('label', { className: S.field },
+        h('span', { className: S.flabel }, props.label),
+        props.children)
+    }
+
+    /* ================================================================== *
+     * 新建路由
+     * ================================================================== */
+
+    /**
+     * The "new route" form.
+     *
+     * Deliberately not a modal: the panel already scrolls, the chain is a
+     * multi-line paste target, and a dialog over a slot panel fights the host's
+     * own layer stack. It expands in place under the header instead.
+     *
+     * The chain box accepts pasted keys *or* a picked provider/model pair. The
+     * picker exists because key spelling is the one thing a person gets wrong:
+     * `parseCandidate` wants `provider/model` with exactly one slash, and a
+     * model id that itself contains a slash would split wrong, so the pair is
+     * assembled from the catalog rather than typed.
+     */
+    function NewRouteForm(props) {
+      var [id, setId] = useState('')
+      var [name, setName] = useState('')
+      var [text, setText] = useState('')
+      var [catalog, setCatalog] = useState(null)
+      var [pick, setPick] = useState('')
+      var [hidden, setHidden] = useState(false)
+      var [busy, setBusy] = useState(false)
+      var existing = props.existing || {}
+
+      useEffect(function () {
+        var alive = true
+        api('/api/catalog').then(function (data) {
+          if (!alive) return
+          setCatalog({ providers: data.providers || [], models: data.models || [] })
+        }).catch(function () {
+          if (alive) setCatalog({ providers: [], models: [], error: true })
+        })
+        return function () { alive = false }
+      }, [])
+
+      var chain = parseChainText(text)
+      var clash = Object.prototype.hasOwnProperty.call(existing, id) ? existing[id] : null
+
+      var submit = function () {
+        if (busy) return undefined
+        if (id === '') return props.onSay('路由 id 不能为空', true)
+        if (chain.length === 0) return props.onSay('至少填一条通道，形如 provider/model', true)
+        setBusy(true)
+        return props.onSubmit({
+          id: id,
+          name: name,
+          chain: chain,
+          hidden: hidden,
+        }).then(function () {
+          setId('')
+          setName('')
+          setText('')
+          setHidden(false)
+          setBusy(false)
+        }).catch(function () { setBusy(false) })
+      }
+
+      var addPick = function () {
+        if (pick === '') return
+        if (chain.indexOf(pick) !== -1) { setPick(''); return }
+        setText(chain.concat([pick]).join('\n'))
+        setPick('')
+      }
+
+      var modelOptions = []
+      if (catalog !== null) {
+        modelOptions.push(h('option', { key: '__none', value: '' },
+          catalog.error ? '读不到通道目录' : '从目录里挑一条…'))
+        for (var i = 0; i < catalog.models.length; i += 1) {
+          var entry = catalog.models[i]
+          var key = entry.provider + '/' + entry.id
+          modelOptions.push(h('option', { key: key, value: key }, key))
+        }
+      }
+
+      return h('div', { className: S.form },
+        h('div', { className: S.formHead },
+          h('span', { className: 'mr-formtitle' }, '新建路由'),
+          h('span', { className: S.spacer }),
+          clash === null ? null : h(Pill, { tone: 'warn' }, '将覆盖已有的同名路由'),
+          h(Button, { mini: true, variant: 'ghost', onClick: props.onClose }, '收起')),
+        h('div', { className: S.formRow },
+          h(Field, { label: 'id' },
+            h('input', {
+              className: S.input,
+              type: 'text',
+              spellCheck: false,
+              placeholder: '例如 free-group',
+              value: id,
+              onChange: function (ev) { setId(ev.target.value.trim()) },
+            })),
+          h(Field, { label: '名称（可空）' },
+            h('input', {
+              className: S.input,
+              type: 'text',
+              placeholder: '只影响显示',
+              value: name,
+              onChange: function (ev) { setName(ev.target.value) },
+            }))),
+        h(Field, { label: '通道（每行一条，或粘贴 JSON 数组）' },
+          h('textarea', {
+            className: S.textarea,
+            spellCheck: false,
+            rows: 4,
+            placeholder: 'deepseek-api/deepseek-chat\nsiliconflow/Qwen/Qwen2.5-72B-Instruct',
+            value: text,
+            onChange: function (ev) { setText(ev.target.value) },
+          })),
+        h('div', { className: S.formRow },
+          h('select', {
+            className: S.input,
+            value: pick,
+            onChange: function (ev) { setPick(ev.target.value) },
+          }, modelOptions),
+          h(Button, { mini: true, onClick: addPick, disabled: pick === '' }, '追加'),
+          h('span', { className: S.spacer }),
+          h('span', { className: S.sub }, chain.length === 0 ? '解析到 0 条通道' : '解析到 ' + chain.length + ' 条通道：' + chain.join(' → '))),
+        h('div', { className: S.formRow },
+          h(Check, {
+            checked: hidden,
+            label: '建好后在 picker 里隐藏',
+            onChange: setHidden,
+          }),
+          h('span', { className: S.spacer }),
+          h(Button, { variant: 'primary', onClick: submit, disabled: busy }, busy ? '写入中…' : '保存路由')))
+    }
+
+    /* ================================================================== *
+     * 一条链
+     * ================================================================== */
+
+    /**
+     * One route: its published ladder, its chain, and the two writes that
+     * belong to it (reorder, show/hide in the picker).
+     *
+     * The head row keeps only the id and its status pills; everything else
+     * (source, last winner, published ladder, last dispatch) sinks to the meta
+     * row underneath, so a scan of the list reads as "which route, is it up".
+     */
+    /* ================================================================== *
+     * 档位与合并：三个小编辑器
+     * ================================================================== */
+
+    /** 从弱到强的展示顺序；不认识的档位排到末尾，仍然显示。 */
+    var EFFORT_ORDER = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'extra_high']
+
+    /** 这条路由所有通道接受的档位并集——「并集」模式下 picker 公布的就是这一套。 */
+    function unionEfforts(route) {
+      var seen = {}
+      var out = []
+      var channels = route.channels || []
+      for (var i = 0; i < channels.length; i += 1) {
+        var list = channels[i].efforts || []
+        for (var j = 0; j < list.length; j += 1) {
+          var name = list[j]
+          if (seen[name] === true) continue
+          seen[name] = true
+          out.push(name)
+        }
+      }
+      return out.sort(function (a, b) {
+        var ia = EFFORT_ORDER.indexOf(a)
+        var ib = EFFORT_ORDER.indexOf(b)
+        if (ia < 0) ia = 90
+        if (ib < 0) ib = 90
+        return ia - ib
+      })
+    }
+
+    /** 每个档位有几条通道接受，用来在档位旁边标一个数字。 */
+    function effortSupport(route) {
+      var counts = {}
+      var channels = route.channels || []
+      for (var i = 0; i < channels.length; i += 1) {
+        var list = channels[i].efforts || []
+        for (var j = 0; j < list.length; j += 1) {
+          counts[list[j]] = (counts[list[j]] || 0) + 1
+        }
+      }
+      return counts
+    }
+
+    function Modal(props) {
+      return h('div', {
+        className: S.scrim,
+        onClick: function (ev) { if (ev.target === ev.currentTarget) props.onClose() },
+      },
+        h('div', { className: S.modal, role: 'dialog', 'aria-modal': 'true', 'aria-label': props.title },
+          h('div', { className: S.modalHead },
+            h('div', { className: S.modalTitle }, props.title),
+            h('button', {
+              className: S.x, title: '关闭', 'aria-label': '关闭', onClick: props.onClose,
+            }, '×')),
+          h('div', { className: S.modalBody }, props.children),
+          h('div', { className: S.modalFoot }, props.foot)))
+    }
+
+    /** 对外档位：勾选这条路由在 picker 里公布哪几个档位，全不勾 = 跟随并集。 */
+    function PublishDialog(props) {
+      var route = props.route
+      var union = unionEfforts(route)
+      var support = effortSupport(route)
+      var [picked, setPicked] = useState(Array.isArray(route.publish) ? route.publish.slice() : [])
+      var [busy, setBusy] = useState(false)
+
+      var toggle = function (name) {
+        setPicked(function (prev) {
+          return prev.indexOf(name) === -1
+            ? prev.concat([name])
+            : prev.filter(function (item) { return item !== name })
+        })
+      }
+      var save = function () {
+        setBusy(true)
+        props.onSave(picked).catch(function () { setBusy(false) })
+      }
+
+      var chips = union.length === 0
+        ? h('div', { className: S.hint }, '这条路由还没有读到任何通道的档位——先让通道探测跑一轮。')
+        : h('div', { className: S.chipRow }, union.map(function (name) {
+          var on = picked.indexOf(name) !== -1
+          return h('button', {
+            key: name,
+            className: S.chip + (on ? ' ' + S.chipOn : ''),
+            'aria-pressed': on ? 'true' : 'false',
+            title: support[name] + ' / ' + (route.channels || []).length + ' 条通道接受这一档',
+            onClick: function () { toggle(name) },
+          }, name, h('i', { className: 'mr-chipn' }, String(support[name] || 0)))
+        }))
+
+      var foot = h('div', { className: 'mr-footrow' },
+        h('span', { className: S.hint }, picked.length === 0
+          ? '不勾 = 跟随通道并集'
+          : '只公布勾选的 ' + picked.length + ' 个档位'),
+        h('span', { className: S.spacer }),
+        h(Button, { variant: 'ghost', onClick: function () { setPicked(union.slice()) } }, '全选'),
+        h(Button, { variant: 'ghost', onClick: function () { setPicked([]) } }, '清空'),
+        h(Button, { disabled: busy, onClick: save }, busy ? '保存中…' : '保存'))
+
+      return h(Modal, { title: '对外档位 · ' + route.id, onClose: props.onClose, foot: foot },
+        h('div', { className: S.hint },
+          'picker 里这条路由只显示勾选的档位。通道各自的档位没变，只是不再全部对外公布。'),
+        chips)
+    }
+
+    /** 单条通道的档位：起别名（把通道自己的档位名映射成对外的统一名字），或固定一档。 */
+    function PolicyDialog(props) {
+      var route = props.route
+      var key = props.channelKey
+      var channel = null
+      var channels = route.channels || []
+      for (var i = 0; i < channels.length; i += 1) {
+        if (channels[i].key === key) channel = channels[i]
+      }
+      var efforts = channel && Array.isArray(channel.efforts) ? channel.efforts : []
+      var policy = (route.channelPolicy && route.channelPolicy[key]) || {}
+      var alias = policy.alias || {}
+      var initial = Object.keys(alias).map(function (level) {
+        return { level: level, target: alias[level] === null ? '' : String(alias[level]) }
+      })
+      if (initial.length === 0) initial = [{ level: '', target: '' }]
+
+      var [rows, setRows] = useState(initial)
+      var [pin, setPin] = useState(policy.pin ? String(policy.pin) : '')
+      var [busy, setBusy] = useState(false)
+
+      var setRow = function (index, patch) {
+        setRows(function (prev) {
+          return prev.map(function (row, at) {
+            return at === index ? { level: patch.level !== undefined ? patch.level : row.level, target: patch.target !== undefined ? patch.target : row.target } : row
+          })
+        })
+      }
+      var addRow = function () {
+        setRows(function (prev) { return prev.concat([{ level: '', target: '' }]) })
+      }
+      var dropRow = function (index) {
+        setRows(function (prev) {
+          return prev.filter(function (_, at) { return at !== index })
+        })
+      }
+      var save = function () {
+        var map = {}
+        var any = false
+        for (var i = 0; i < rows.length; i += 1) {
+          var level = rows[i].level.trim()
+          if (level === '') continue
+          map[level] = rows[i].target === '' ? null : rows[i].target
+          any = true
+        }
+        setBusy(true)
+        props.onSave({
+          alias: any ? map : null,
+          pin: pin === '' ? null : pin,
+        }).catch(function () { setBusy(false) })
+      }
+
+      var targetOptions = [h('option', { key: '__none', value: '' }, '不映射')].concat(efforts.map(function (name) {
+        return h('option', { key: name, value: name }, name)
+      }))
+
+      var aliasRows = rows.map(function (row, index) {
+        return h('div', { className: S.aliasRow, key: 'row' + index },
+          h('input', {
+            className: S.input,
+            placeholder: '对外名字，例如 heavy',
+            value: row.level,
+            onChange: function (ev) { setRow(index, { level: ev.target.value }) },
+          }),
+          h('span', { className: 'mr-arrow' }, '→'),
+          h('select', {
+            className: S.input,
+            value: row.target,
+            onChange: function (ev) { setRow(index, { target: ev.target.value }) },
+          }, targetOptions),
+          h(Button, {
+            mini: true, variant: 'ghost', danger: true, title: '删掉这行',
+            onClick: function () { dropRow(index) },
+          }, '删除'))
+      })
+
+      var pinOptions = [h('option', { key: '__none', value: '' }, '不固定（参与并集）')].concat(efforts.map(function (name) {
+        return h('option', { key: name, value: name }, '固定为 ' + name)
+      }))
+
+      var foot = h('div', { className: 'mr-footrow' },
+        h('span', { className: S.hint }, '别名让这条通道接受统一的档位名；固定档会让它不再参与并集。'),
+        h('span', { className: S.spacer }),
+        h(Button, { variant: 'ghost', onClick: props.onClose }, '取消'),
+        h(Button, { disabled: busy, onClick: save }, busy ? '保存中…' : '保存'))
+
+      return h(Modal, { title: '通道档位 · ' + key, onClose: props.onClose, foot: foot },
+        h('div', { className: S.formRow },
+          h('label', { className: S.flabel }, '固定档位'),
+          h('select', {
+            className: S.input, value: pin, onChange: function (ev) { setPin(ev.target.value) },
+          }, pinOptions)),
+        h('div', { className: S.hint }, '这条通道自己的档位：' + (efforts.length === 0 ? '未知' : efforts.join(' / '))),
+        h('div', { className: S.formRow },
+          h('label', { className: S.flabel }, '档位别名'),
+          h('div', { className: 'mr-aliasbox' },
+            aliasRows,
+            h(Button, { mini: true, variant: 'ghost', onClick: addRow }, '+ 加一行'))))
+    }
+
+    /** 路由合并：把一条路由的通道整体并入另一条。 */
+    function MergeDialog(props) {
+      var route = props.route
+      var others = (props.routes || []).filter(function (item) {
+        return item.id !== route.id && item.source === 'file'
+      })
+      var [into, setInto] = useState(others.length > 0 ? others[0].id : '')
+      var [mode, setMode] = useState('hide')
+      var [busy, setBusy] = useState(false)
+
+      var save = function () {
+        if (into === '') return undefined
+        setBusy(true)
+        return props.onSave({ from: route.id, into: into, mode: mode }).catch(function () { setBusy(false) })
+      }
+
+      var count = (route.channels || []).length
+      var foot = h('div', { className: 'mr-footrow' },
+        h('span', { className: S.hint }, '重复的通道自动跳过，链序保持目标路由原有顺序。'),
+        h('span', { className: S.spacer }),
+        h(Button, { variant: 'ghost', onClick: props.onClose }, '取消'),
+        h(Button, { variant: 'primary', disabled: busy || into === '', onClick: save },
+          busy ? '合并中…' : '合并'))
+
+      if (others.length === 0) {
+        return h(Modal, { title: '合并路由 · ' + route.id, onClose: props.onClose, foot: foot },
+          h('div', { className: S.warnBox },
+            '没有可合并的目标：只有写在 routes.json 里的路由才能接收通道。'))
+      }
+
+      return h(Modal, { title: '合并路由 · ' + route.id, onClose: props.onClose, foot: foot },
+        h('div', { className: S.hint },
+          '把「' + route.id + '」的 ' + count + ' 条通道整体并入下面这条路由，相当于剪切-粘贴。'),
+        h('div', { className: S.formRow },
+          h('label', { className: S.flabel }, '并入'),
+          h('select', {
+            className: S.input, value: into, onChange: function (ev) { setInto(ev.target.value) },
+          }, others.map(function (item) {
+            return h('option', { key: item.id, value: item.id },
+              item.id + ' · ' + (item.channels || []).length + ' 条通道')
+          }))),
+        h('div', { className: S.formRow },
+          h('label', { className: S.flabel }, '源路由'),
+          h(Segmented, {
+            label: '合并后源路由',
+            value: mode,
+            onPick: setMode,
+            options: [
+              { value: 'hide', label: '保留但隐藏', title: 'routes.json 里留着，picker 里不再显示' },
+              { value: 'delete', label: '直接删除', title: '把源路由整条从 routes.json 删掉' },
+            ],
+          })))
+    }
+
+    function RouteCard(props) {
+      var route = props.route
+      var [dragKey, setDragKey] = useState(null)
+      var [overKey, setOverKey] = useState(null)
+      var [adding, setAdding] = useState(false)
+      var [pick, setPick] = useState('')
+      var channels = route.channels || []
+      var keys = channels.map(function (ch) { return ch.key })
+
+      /** Explicit arrows: drag is nice, but a list this dense needs a keyboard path. */
+      var move = function (index, delta) {
+        var target = index + delta
+        if (target < 0 || target >= keys.length) return
+        var next = reorder(keys, keys[index], keys[target])
+        if (next !== null) props.onChain(route.id, next)
+      }
+
+      var onDrop = function (targetKey) {
+        var next = reorder(keys, dragKey, targetKey)
+        setDragKey(null)
+        setOverKey(null)
+        if (next === null) return
+        props.onChain(route.id, next)
+      }
+
+      /** Alt+Up / Alt+Down moves the focused channel one slot. */
+      var onKeyDown = function (ev, index, key) {
+        if (ev.altKey !== true) return
+        if (ev.key !== 'ArrowUp' && ev.key !== 'ArrowDown') return
+        ev.preventDefault()
+        var target = ev.key === 'ArrowUp' ? index - 1 : index + 1
+        if (target < 0 || target >= keys.length) return
+        var next = reorder(keys, key, keys[target])
+        if (next === null) return
+        props.onChain(route.id, next)
+      }
+
+      var usable = 0
+      var cooling = 0
+      var dead = 0
+      var off = 0
+      for (var ci = 0; ci < channels.length; ci += 1) {
+        var probe = channels[ci]
+        if (probe.disabled) { off += 1; continue }
+        var probeFault = probe.fault
+        if (probeFault) {
+          if (typeof probeFault.retryInMs === 'number' && probeFault.retryInMs > 0) cooling += 1
+          else dead += 1
+        }
+        if (probe.live !== false) usable += 1
+      }
+      var status = { tone: 'good', text: '可用' }
+      if (channels.length === 0) status = { tone: 'muted', text: '无通道' }
+      else if (off === channels.length) status = { tone: 'muted', text: '全部禁用' }
+      else if (usable === 0) status = { tone: 'bad', text: '全部冷却' }
+      else if (cooling > 0) status = { tone: 'warn', text: '部分冷却' }
+      else if (dead > 0) status = { tone: 'warn', text: '有故障记录' }
+      else if (off > 0) status = { tone: 'warn', text: off + ' 条禁用' }
+
+      var head = h('div', { className: S.rhead },
+        h('span', { className: S.id }, route.id),
+        h(Pill, { tone: status.tone }, status.text),
+        route.hidden ? h(Pill, { tone: 'muted' }, 'picker 里隐藏') : null,
+        h('span', { className: S.ractions },
+          usable > 0
+            ? h(Button, {
+              mini: true,
+              variant: 'ghost',
+              title: '发一条真实请求，验证这条路由现在能不能打通',
+              onClick: function () { props.onProbe(route.id) },
+            }, '测试')
+            : null,
+          h(Button, {
+            mini: true,
+            variant: 'ghost',
+            onClick: function () { props.onVisibility(route.id, !route.hidden) },
+          }, route.hidden ? '在 picker 中显示' : '在 picker 中隐藏'),
+          route.source === 'file'
+            ? h(Button, {
+              mini: true,
+              variant: 'ghost',
+              title: '把这条路由的通道整体并入另一条路由',
+              onClick: function () { props.onEdit('merge', route.id, null) },
+            }, '合并…')
+            : null,
+          route.source === 'file'
+            ? h(Button, {
+              mini: true,
+              variant: 'ghost',
+              danger: true,
+              title: '从 routes.json 里删掉这条路由',
+              onClick: function () { props.onDelete(route.id) },
+            }, '删除')
+            : null))
+
+      var meta = h('div', { className: S.rmeta },
+        h(Pill, { tone: route.source === 'file' ? 'accent' : 'muted', icon: false },
+          route.source === 'file' ? '手写' : '自动发现'),
+        route.name ? h('span', { className: S.metaTxt }, route.name) : null,
+        route.lastGood ? h(Pill, { tone: 'good', icon: false }, '上次走 ' + route.lastGood) : null,
+        h('button', {
+          className: S.metaBtn,
+          title: '选择这条路由对外公布哪几个思考档位',
+          onClick: function () { props.onEdit('publish', route.id, null) },
+        },
+          '对外档位：' + effortLabel(route.ladder && route.ladder.published),
+          h('i', { className: 'mr-metabtn-ico' }, '✎')),
+        route.ladder && route.ladder.default
+          ? h(Pill, { tone: 'muted', icon: false }, '默认档 ' + route.ladder.default)
+          : null)
+
+      var list = h('ul', { className: S.chain }, channels.map(function (ch, index) {
+        var cls = S.ch
+        var fault = ch.fault
+        var isCooling = fault !== null && fault !== undefined
+          && typeof fault.retryInMs === 'number' && fault.retryInMs > 0
+        var isDead = fault !== null && fault !== undefined && !isCooling
+        if (isCooling) cls += ' mr-cool'
+        if (isDead) cls += ' mr-dead'
+        if (ch.disabled) cls += ' mr-off'
+        if (ch.preferred) cls += ' mr-pref'
+        if (dragKey === ch.key) cls += ' mr-drag'
+        if (overKey === ch.key) cls += ' mr-over'
+
+        var state = null
+        if (ch.disabled) {
+          state = h('span', { className: S.chstate }, h(Pill, { tone: 'muted' }, '已禁用'))
+        } else if (isCooling) {
+          state = h('span', { className: S.chstate },
+            h(Pill, { tone: 'warn' }, '冷却 ' + Math.ceil(fault.retryInMs / 1000) + 's · ' + (fault.code || '?')),
+            h(Button, {
+              mini: true,
+              variant: 'ghost',
+              onClick: function () { props.onClear(ch.key) },
+            }, '解除'))
+        } else if (isDead) {
+          state = h('span', { className: S.chstate },
+            h(Pill, { tone: 'bad' }, '不可用 · ' + (fault.code || '?')),
+            h(Button, {
+              mini: true,
+              variant: 'ghost',
+              onClick: function () { props.onClear(ch.key) },
+            }, '解除'))
+        } else if (ch.preferred) {
+          state = h('span', { className: S.chstate }, h(Pill, { tone: 'good' }, '优先'))
+        } else if (index === 0) {
+          state = h('span', { className: S.chstate }, h(Pill, { tone: 'accent' }, '链首'))
+        }
+
+        return h('li', {
+          key: ch.key,
+          className: cls,
+          draggable: true,
+          tabIndex: 0,
+          title: '拖到另一条通道上换序；聚焦后按 Alt+↑ / Alt+↓ 也能换序',
+          'aria-label': '第 ' + (index + 1) + ' 条通道 ' + ch.key,
+          onKeyDown: function (ev) { onKeyDown(ev, index, ch.key) },
+          onDragStart: function (ev) {
+            setDragKey(ch.key)
+            try {
+              ev.dataTransfer.setData('text/plain', ch.key)
+              ev.dataTransfer.effectAllowed = 'move'
+            } catch (err) { /* 某些环境禁写 dataTransfer，键位状态已经够用 */ }
+          },
+          onDragEnd: function () { setDragKey(null); setOverKey(null) },
+          onDragOver: function (ev) {
+            ev.preventDefault()
+            try { ev.dataTransfer.dropEffect = 'move' } catch (err) { /* 同上 */ }
+            if (overKey !== ch.key) setOverKey(ch.key)
+          },
+          onDragLeave: function () {
+            if (overKey === ch.key) setOverKey(null)
+          },
+          onDrop: function (ev) {
+            ev.preventDefault()
+            onDrop(ch.key)
+          },
+        },
+          h('span', { className: S.idx, 'aria-hidden': 'true' }, String(index + 1)),
+          h('span', { className: S.chmain },
+            h('span', { className: S.key }, ch.key),
+            h('span', { className: S.eff }, effortLabel(ch.efforts)),
+            route.channelPolicy && route.channelPolicy[ch.key]
+              ? h('span', {
+                className: 'mr-polmark',
+                title: '这条通道设了档位别名或固定档',
+              }, '档位设定')
+              : null),
+          state,
+          h('span', { className: S.chacts },
+            h(Button, {
+              mini: true, variant: 'ghost',
+              title: '给这条通道的档位起别名，或固定用某一档',
+              onClick: function () { props.onEdit('policy', route.id, ch.key) },
+            }, '档位'),
+            h(Button, {
+              mini: true, variant: 'ghost', title: '上移一位', disabled: index === 0,
+              onClick: function () { move(index, -1) },
+            }, '↑'),
+            h(Button, {
+              mini: true, variant: 'ghost', title: '下移一位', disabled: index === keys.length - 1,
+              onClick: function () { move(index, 1) },
+            }, '↓'),
+            ch.disabled
+              ? h(Button, { mini: true, variant: 'ghost', onClick: function () { props.onChannel(route.id, 'enable', ch.key) } }, '启用')
+              : h(Button, { mini: true, variant: 'ghost', onClick: function () { props.onChannel(route.id, 'disable', ch.key) } }, '禁用'),
+            h(Button, {
+              mini: true, variant: 'ghost', danger: true, title: '从这条路由里删掉该通道',
+              onClick: function () { props.onChannel(route.id, 'remove', ch.key) },
+            }, '删除')))
+      }))
+
+      var foot = null
+      if (route.lastDispatch && route.lastDispatch.at) {
+        var when = new Date(route.lastDispatch.at).toLocaleString()
+        var skipped = (route.lastDispatch.skipped || []).length
+        foot = h('div', { className: S.foot }, '上次分发 ' + when + ' · 换腿 ' + skipped + ' 次')
+      }
+
+      var addRow
+      if (adding) {
+        var catalog = props.catalog
+        var modelOptions = [h('option', { key: '__none', value: '' },
+          catalog === null ? '正在读取通道目录…' : '选择要添加的通道…')]
+        if (catalog !== null) {
+          var grouped = {}
+          for (var mi = 0; mi < (catalog.models || []).length; mi += 1) {
+            var entry = catalog.models[mi]
+            var value = entry.provider + '/' + entry.id
+            if (keys.indexOf(value) !== -1) continue
+            if (grouped[entry.provider] === undefined) grouped[entry.provider] = []
+            grouped[entry.provider].push(entry.id)
+          }
+          Object.keys(grouped).sort().forEach(function (provider) {
+            modelOptions.push(h('optgroup', { key: provider, label: provider },
+              grouped[provider].map(function (model) {
+                var value = provider + '/' + model
+                return h('option', { key: value, value: value }, model)
+              })))
+          })
+        }
+        addRow = h('div', { className: S.addch },
+          h('select', {
+            className: S.input + ' mr-addsel',
+            value: pick,
+            onChange: function (ev) { setPick(ev.target.value) },
+          }, modelOptions),
+          h(Button, {
+            mini: true,
+            disabled: pick === '',
+            onClick: function () {
+              props.onChannel(route.id, 'add', pick)
+              setPick('')
+            },
+          }, '添加'),
+          h(Button, { mini: true, variant: 'ghost', onClick: function () { setAdding(false) } }, '收起'))
+      } else {
+        addRow = h('div', { className: S.addch },
+          h(Button, {
+            mini: true, variant: 'ghost',
+            onClick: function () {
+              setAdding(true)
+              if (props.catalog === null) props.onNeedCatalog()
+            },
+          }, '+ 添加通道'))
+      }
+
+      return h('div', { className: S.route }, head, meta, list, addRow, foot)
+    }
+
+    /* ================================================================== *
+     * 面板
+     * ================================================================== */
+
+    /** Skeleton cards: the shape of the answer, before the answer arrives. */
+    function Skeleton() {
+      return h('div', { className: S.skel, 'aria-hidden': 'true' },
+        h('i', null),
+        h('i', { className: 'mr-skel-short' }),
+        h('i', null))
+    }
+
+    function RouterPanel() {
+      var store = useRouterState()
+      var state = store.state
+      var [toast, setToast] = useState(null)
+      var [needle, setNeedle] = useState(null)
+      var [formOpen, setFormOpen] = useState(false)
+      var [catalog, setCatalog] = useState(null)
+      var [dlg, setDlg] = useState(null)
+
+      /** The channel catalog is only needed once somebody opens an "add" row. */
+      var loadCatalog = function () {
+        if (catalog !== null) return
+        api('/api/catalog').then(function (data) {
+          setCatalog({ providers: data.providers || [], models: data.models || [] })
+        }).catch(function () {
+          setCatalog({ providers: [], models: [], error: true })
+        })
+      }
+
+      var say = useCallback(function (text, bad) {
+        setToast({ text: text, bad: bad === true })
+      }, [])
+
+      useEffect(function () {
+        if (toast === null) return undefined
+        var timer = setTimeout(function () { setToast(null) }, 5000)
+        return function () { clearTimeout(timer) }
+      }, [toast])
+
+      /** Every write answers with the fresh state; adopt it instead of re-reading. */
+      var write = useCallback(function (path, body, ok) {
+        return api(path, body).then(function (data) {
+          if (data && data.state) store.setState(data.state)
+          else store.reload()
+          if (ok) say(typeof ok === 'function' ? ok(data) : ok)
+          return data
+        }).catch(function (err) {
+          say('失败：' + err.message, true)
+          throw err
+        })
+      }, [store, say])
+
+      var onOptions = function (patch) {
+        write('/api/options', patch, '已保存').then(function () {
+          if (Object.prototype.hasOwnProperty.call(patch, 'showInSidebar')) {
+            setSidebarSeat(patch.showInSidebar === true)
+          }
+        }).catch(function () {})
+      }
+      var onChannel = function (id, action, key) {
+        var done = {
+          add: '已添加 ',
+          remove: '已删除 ',
+          disable: '已禁用 ',
+          enable: '已启用 ',
+        }[action] || '已更新 '
+        return write('/api/route/channel', { id: id, action: action, key: key }, done + key).catch(function () {})
+      }
+      var onProbe = function (id) {
+        return write('/api/probe', { model: id }, function (data) {
+          var report = data.report || {}
+          if (report.ok) return '探针成功：' + (report.channel || '?') + ' · ' + report.ms + 'ms'
+          return '探针失败：' + ((report.error && report.error.code) || report.error || '?')
+        }).catch(function () {})
+      }
+      var onVisibility = function (id, hidden) {
+        write('/api/visibility', { id: id, hidden: hidden }, '已保存').catch(function () {})
+      }
+      var onChain = function (id, chain) {
+        write('/api/chain', { id: id, chain: chain }, '链序已保存').catch(function () {})
+      }
+      var onClear = function (key) {
+        write('/api/cooldown/clear', { key: key }, '已解除 ' + key + ' 的冷却').catch(function () {})
+      }
+      var onClearAll = function () {
+        write('/api/cooldown/clear-all', {}, function (data) { return '清除了 ' + data.cleared + ' 条冷却' }).catch(function () {})
+      }
+      var onSubmitRoute = function (draft) {
+        return write('/api/route', draft, function (data) {
+          return (data.created ? '已新建路由 ' : '已覆盖路由 ') + data.id + ' · ' + data.chain.length + ' 条通道'
+        })
+      }
+      var onDeleteRoute = function (id) {
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+            && !window.confirm('删除路由「' + id + '」？它的通道列表会从 routes.json 里移除。')) {
+          return undefined
+        }
+        return write('/api/route/delete', { id: id }, '已删除路由 ' + id).catch(function () {})
+      }
+
+      /** 三个编辑器共用一套打开/关闭语义：路由 id + 可选通道 key。 */
+      var onEdit = function (kind, id, key) {
+        setDlg({ kind: kind, id: id, key: key === undefined ? null : key })
+      }
+      var closeDlg = function () { setDlg(null) }
+
+      var onPublish = function (id, list) {
+        return write('/api/route/publish', { id: id, publish: list }, function (data) {
+          return data.publish.length > 0
+            ? '对外档位已设为 ' + data.publish.join(' / ')
+            : '对外档位已恢复为通道并集'
+        })
+      }
+      var onPolicy = function (id, key, patch) {
+        return write('/api/route/policy', {
+          id: id,
+          key: key,
+          alias: patch.alias,
+          pin: patch.pin,
+        }, '已保存 ' + key + ' 的档位设定')
+      }
+      var onMerge = function (from, into, mode) {
+        return write('/api/route/merge', { from: from, into: into, mode: mode }, function (data) {
+          return '已把 ' + data.from + ' 的 ' + data.added + ' 条通道并入 ' + data.into
+        })
+      }
+
+      if (store.loading && state === null) {
+        return h('div', { className: S.panel },
+          h('div', { className: S.page },
+            h('div', { className: S.hero },
+              h('div', { className: S.mark }, h(Icon, { name: 'ladder', size: 18 })),
+              h('div', { className: S.heroText },
+                h('div', { className: S.title }, '联合模型选择器'),
+                h('div', { className: S.sub }, '正在读取路由表…'))),
+            h(Skeleton, null),
+            h(Skeleton, null)))
+      }
+
+      if (state === null) {
+        var raw = String(store.error || '未知原因')
+        var cut = raw.indexOf(': ')
+        var code = cut > 0 ? raw.slice(0, cut) : 'READ_FAILED'
+        var message = cut > 0 ? raw.slice(cut + 2) : raw
+        return h('div', { className: S.panel },
+          h('div', { className: S.page },
+            h('div', { className: S.err, role: 'alert' },
+              h('div', { className: 'mr-err-head' },
+                h(Icon, { name: 'alert', size: 16 }),
+                h('span', null, '读不到路由表')),
+              h('div', { className: 'mr-err-body' },
+                h('code', { className: 'mr-code' }, code),
+                h('span', null, message)),
+              h('div', { className: 'mr-err-actions' },
+                h(Button, { variant: 'primary', onClick: store.reload }, '重试')))))
+      }
+
+      var opts = state.options || {}
+      var routes = sortRoutes(state.routes)
+      var shown = filterRoutes(routes, needle || '')
+      var stat = counts(routes)
+      var cooling = coolingCount(routes)
+      var pmode = pickerModeOf(opts.picker)
+      var byId = {}
+      for (var ri = 0; ri < routes.length; ri += 1) byId[routes[ri].id] = routes[ri]
+
+      var hero = h('div', { className: S.hero },
+        h('div', { className: S.mark }, h(Icon, { name: 'ladder', size: 18 })),
+        h('div', { className: S.heroText },
+          h('div', { className: S.title }, '联合模型选择器'),
+          h('div', { className: S.sub },
+            '对外 provider ' + (state.provider || '?') +
+            (state.files && state.files.routes ? ' · ' + state.files.routes : ''))),
+        h('div', { className: S.stats },
+          h('div', { className: S.stat },
+            h('b', null, String(stat.routes)),
+            h('span', null, '路由数')),
+          h('div', { className: S.stat },
+            h('b', null, stat.live + '/' + stat.channels),
+            h('span', null, '可用通道')),
+          h('div', { className: S.stat },
+            h('b', null, String(cooling)),
+            h('span', null, '冷却数'))),
+        h('div', { className: S.heroActions },
+          h(Button, { variant: 'primary', onClick: function () { setFormOpen(!formOpen) } },
+            formOpen ? '收起新建' : '新建路由'),
+          h(Button, { onClick: function () { store.reload(); say('已刷新') } }, '刷新'),
+          h(Button, { variant: 'ghost', onClick: onClearAll }, '清空全部冷却')))
+
+      var controls = h('div', { className: S.controls },
+        h('div', { className: S.cgroup },
+          h('div', { className: S.ctitle },
+            h('b', null, '档位聚合'),
+            h('span', null, '决定 picker 里这条路由对外公布哪些档位')),
+          h('div', { className: S.crow },
+            h(Segmented, {
+              label: '档位聚合',
+              value: opts.effortMode,
+              onPick: function (v) { onOptions({ effortMode: v }) },
+              options: [
+                { value: 'union', label: '并集', title: '所有通道接受的档位都出现在 picker 里' },
+                { value: 'primary', label: '主通道', title: '只发链首那条通道的档位' },
+                { value: 'intersection', label: '交集', title: '只发所有通道都接受的档位' },
+              ],
+            }),
+            h(Check, {
+              checked: opts.sticky, label: '记住上次成功的通道',
+              title: '同一条链下次先试上次成功的那条，失败后仍按链序回退',
+              onChange: function (v) { onOptions({ sticky: v }) },
+            }),
+            h(Check, {
+              checked: opts.showInSidebar === true, label: '在侧边栏显示入口',
+              title: '默认只在设置页里打开；勾选后侧边栏多一个图标',
+              onChange: function (v) { onOptions({ showInSidebar: v }) },
+            }),
+            h(Check, {
+              checked: opts.discover, label: '自动发现同名模型',
+              title: '把其它通道里同名的模型收进同一条链',
+              onChange: function (v) { onOptions({ discover: v }) },
+            }),
+            h(Check, {
+              checked: opts.appendDiscovered, label: '发现的通道追加到链尾',
+              title: '关掉时，新发现的通道插在链首（会改变首选通道）',
+              onChange: function (v) { onOptions({ appendDiscovered: v }) },
+            }),
+            h(Check, {
+              checked: opts.includeUndiscovered, label: '为未列出的模型建自动路由',
+              title: '只对通道里真实存在、但 routes.json 没写的模型建链',
+              onChange: function (v) { onOptions({ includeUndiscovered: v }) },
+            }))),
+        h('div', { className: S.cgroup },
+          h('div', { className: S.ctitle },
+            h('b', null, 'picker 过滤'),
+            h('span', null, pickerHint(opts.picker))),
+          h('div', { className: S.crow },
+            h(Segmented, {
+              label: 'picker 过滤',
+              value: pmode,
+              onPick: function (v) {
+                if (v === 'off') return onOptions({ picker: null })
+                var list = opts.picker && Array.isArray(opts.picker.list) ? opts.picker.list : []
+                if (list.length === 0) {
+                  say('过滤列表还是空的：先往 routes.json 里写 picker.list，再启用过滤。', true)
+                  return undefined
+                }
+                return onOptions({
+                  picker: {
+                    mode: v,
+                    list: list,
+                    alwaysVisible: opts.picker && Array.isArray(opts.picker.alwaysVisible) ? opts.picker.alwaysVisible : [],
+                  },
+                })
+              },
+              options: [
+                { value: 'off', label: '不过滤', title: 'picker 里显示所有通道（包括本插件聚合出来的）' },
+                { value: 'hide', label: '只留列表内', title: '隐藏列表之外的通道，picker 只剩你挑的那几个' },
+                { value: 'keep', label: '隐藏列表内', title: '隐藏列表里的通道，用于挡掉不想看见的组' },
+              ],
+            }),
+            h('span', { className: S.spacer }),
+            h('input', {
+              className: S.search,
+              type: 'search',
+              placeholder: '筛选模型 / 通道',
+              value: needle === null ? '' : needle,
+              onChange: function (ev) { setNeedle(ev.target.value) },
+            }))))
+
+      var body
+      if (shown.length === 0) {
+        var none = routes.length === 0
+        body = h('div', { className: S.empty },
+          h('div', { className: 'mr-empty-ico' }, h(Icon, { name: none ? 'routes' : 'search', size: 18 })),
+          h('div', { className: 'mr-empty-t' }, none ? '还没有任何路由' : '没有匹配的路由'),
+          h('div', { className: 'mr-empty-d' }, none
+            ? '给任意一个通道发一条消息，或者往 routes.json 里写一条，路由就会出现在这里。'
+            : '没有匹配「' + (needle || '') + '」的路由。换个关键词，或者清掉筛选。'),
+          none
+            ? h(Button, { variant: 'primary', onClick: function () { setFormOpen(true) } }, '新建路由')
+            : h(Button, { onClick: function () { setNeedle(null) } }, '清除筛选'))
+      } else {
+        body = h('div', { className: S.routes }, shown.map(function (route) {
+          return h(RouteCard, {
+            key: route.id,
+            route: route,
+            onChain: onChain,
+            onVisibility: onVisibility,
+            onClear: onClear,
+            onDelete: onDeleteRoute,
+            onChannel: onChannel,
+            onProbe: onProbe,
+            onEdit: onEdit,
+            catalog: catalog,
+            onNeedCatalog: loadCatalog,
+          })
+        }))
+      }
+
+      var dialogNode = null
+      if (dlg !== null) {
+        var target = byId[dlg.id]
+        if (target !== undefined) {
+          if (dlg.kind === 'publish') {
+            dialogNode = h(PublishDialog, {
+              route: target,
+              onClose: closeDlg,
+              onSave: function (list) {
+                return onPublish(dlg.id, list).then(closeDlg)
+              },
+            })
+          } else if (dlg.kind === 'policy' && dlg.key !== null) {
+            dialogNode = h(PolicyDialog, {
+              route: target,
+              channelKey: dlg.key,
+              onClose: closeDlg,
+              onSave: function (patch) {
+                return onPolicy(dlg.id, dlg.key, patch).then(closeDlg)
+              },
+            })
+          } else if (dlg.kind === 'merge') {
+            dialogNode = h(MergeDialog, {
+              route: target,
+              routes: routes,
+              onClose: closeDlg,
+              onSave: function (draft) {
+                return onMerge(draft.from, draft.into, draft.mode).then(closeDlg)
+              },
+            })
+          }
+        }
+      }
+
+      return h('div', { className: S.panel },
+        h('div', { className: S.page },
+          hero,
+          formOpen
+            ? h(NewRouteForm, {
+              existing: byId,
+              onSay: say,
+              onSubmit: onSubmitRoute,
+              onClose: function () { setFormOpen(false) },
+            })
+            : null,
+          controls,
+          body),
+        dialogNode,
+        toast === null ? null : h('div', {
+          className: S.toast + (toast.bad ? ' mr-toast-bad' : ''),
+          role: 'status',
+        },
+          h(Icon, { name: toast.bad ? 'alert' : 'ok', size: 14 }),
+          h('span', null, toast.text)))
+    }
+
+    /* ================================================================== *
+     * 侧栏图标
+     * ================================================================== */
+
+    /** Rail glyph: one line splitting into three — one model, many channels. */
+    function RailIcon(props) {
+      var size = props && typeof props.size === 'number' ? props.size : 16
+      return h(Icon, { name: 'ladder', size: size, className: 'mr-rail-icon' })
+    }
+
+    /* ================================================================== *
+     * 样式
+     * ================================================================== */
+
+    var CSS = [
+      /* 令牌：全部来自宿主 --dsw-alias-*，每个都带字面回退。 */
+      '.mr-panel{',
+      '--mr-accent:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#2563eb));',
+      '--mr-good:var(--dsw-alias-state-success-primary,#15803d);',
+      '--mr-warn:var(--dsw-alias-state-warning-primary,var(--dsw-alias-state-warn-primary,#b45309));',
+      '--mr-bad:var(--dsw-alias-state-error-primary,#b91c1c);',
+      '--mr-fg:var(--dsw-alias-label-primary,#1f2328);',
+      '--mr-fg2:var(--dsw-alias-label-secondary,#5b616b);',
+      '--mr-fg3:var(--dsw-alias-label-tertiary,#6b717b);',
+      '--mr-line:var(--dsw-alias-border-l1,rgba(127,127,127,.22));',
+      '--mr-line2:var(--dsw-alias-border-l2,rgba(127,127,127,.34));',
+      '--mr-line3:var(--dsw-alias-border-l3,rgba(127,127,127,.55));',
+      '--mr-surface:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.05));',
+      '--mr-surface2:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.09));',
+      '--mr-solid:var(--dsw-alias-bg-layer-3,#fbfbfc);',
+      '--mr-hover:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1));',
+      '--mr-danger-hover:var(--dsw-alias-interactive-bg-hover-danger,rgba(185,28,28,.08));',
+      '--mr-on-accent:var(--dsw-alias-label-on-accent,#fff);',
+      '--mr-radius:8px;',
+      '--mr-radius-lg:12px;',
+      '--mr-e1:0 1px 2px rgba(16,24,40,.06);',
+      '--mr-e2:0 8px 20px rgba(16,24,40,.12);',
+      '--mr-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"PingFang SC","Microsoft YaHei",monospace;',
+      'display:flex;flex-direction:column;box-sizing:border-box;',
+      'height:100%;min-height:0;max-width:100%;overflow:auto;padding:16px 18px 56px;',
+      'color:var(--mr-fg);font-size:13px;line-height:1.55;',
+      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;',
+      '-webkit-font-smoothing:antialiased}',
+      '@media (prefers-color-scheme:dark){',
+      '.mr-panel{',
+      '--mr-accent:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#60a5fa));',
+      '--mr-good:var(--dsw-alias-state-success-primary,#4ade80);',
+      '--mr-warn:var(--dsw-alias-state-warning-primary,var(--dsw-alias-state-warn-primary,#fbbf24));',
+      '--mr-bad:var(--dsw-alias-state-error-primary,#f87171);',
+      '--mr-fg:var(--dsw-alias-label-primary,#e8e8e8);',
+      '--mr-fg2:var(--dsw-alias-label-secondary,#a3a9b3);',
+      '--mr-fg3:var(--dsw-alias-label-tertiary,#9aa1ab);',
+      '--mr-surface:var(--dsw-alias-bg-layer-1,rgba(255,255,255,.04));',
+      '--mr-surface2:var(--dsw-alias-bg-layer-2,rgba(255,255,255,.08));',
+      '--mr-solid:var(--dsw-alias-bg-layer-3,#1b1e22);',
+      '--mr-hover:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));',
+      '--mr-danger-hover:var(--dsw-alias-interactive-bg-hover-danger,rgba(248,113,113,.12));',
+      '--mr-e1:0 1px 2px rgba(0,0,0,.45);',
+      '--mr-e2:0 10px 24px rgba(0,0,0,.5);',
+      '}',
+      '}',
+      '.mr-panel *{box-sizing:border-box}',
+      '.mr-page{display:flex;flex-direction:column;gap:14px;min-width:0;container-type:inline-size}',
+      '.mr-spacer{flex:1 1 auto;min-width:8px}',
+      '.mr-ico{display:block;flex:none}',
+      '.mr-mono{font-family:var(--mr-mono)}',
+
+      /* ── hero：34px 图标 mark + 17px 标题 + 12px 副标题 + 三个数字块 ── */
+      '.mr-hero{display:flex;align-items:flex-start;gap:12px 16px;flex-wrap:wrap}',
+      '.mr-mark{width:34px;height:34px;flex:none;display:flex;align-items:center;justify-content:center;',
+      'border-radius:10px;border:1px solid var(--mr-line);background:var(--mr-surface2);color:var(--mr-accent)}',
+      '.mr-hero-text{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 200px}',
+      '.mr-title{font-size:17px;font-weight:650;line-height:1.3;letter-spacing:.01em}',
+      '.mr-sub{font-size:12px;line-height:1.5;color:var(--mr-fg2);overflow-wrap:anywhere}',
+      '.mr-stats{display:flex;gap:8px;flex:none}',
+      '.mr-stat{display:flex;flex-direction:column;gap:1px;min-width:62px;padding:6px 10px;',
+      'border-radius:var(--mr-radius);border:1px solid var(--mr-line);background:var(--mr-surface)}',
+      '.mr-stat b{font-size:16px;font-weight:700;line-height:1.25;font-variant-numeric:tabular-nums}',
+      '.mr-stat span{font-size:10.5px;line-height:1.4;color:var(--mr-fg2);white-space:nowrap}',
+      '.mr-hero-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto}',
+
+      /* ── 控制区：唯一一张 surface 卡，12px 圆角、无阴影、无边框 ── */
+      '.mr-controls{display:flex;flex-direction:column;border-radius:var(--mr-radius-lg);',
+      'background:var(--mr-surface);overflow:hidden}',
+      '.mr-cgroup{display:flex;flex-direction:column;gap:8px;padding:12px 14px}',
+      '.mr-cgroup+.mr-cgroup{border-top:1px solid var(--mr-line)}',
+      '.mr-ctitle{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}',
+      '.mr-ctitle b{font-size:12px;font-weight:650;letter-spacing:.02em}',
+      '.mr-ctitle span{font-size:11.5px;line-height:1.5;color:var(--mr-fg2);min-width:0;overflow-wrap:anywhere}',
+      '.mr-crow{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap}',
+
+      /* ── 控件 ── */
+      '.mr-seg{display:inline-flex;padding:2px;gap:2px;border:1px solid var(--mr-line2);',
+      'border-radius:var(--mr-radius);background:var(--mr-surface2);max-width:100%}',
+      '.mr-segbtn{cursor:pointer;border:0;border-radius:calc(var(--mr-radius) - 3px);background:transparent;',
+      'font:inherit;font-size:12px;line-height:1.5;padding:3px 11px;color:var(--mr-fg2);white-space:nowrap;',
+      'transition:background-color .12s ease,color .12s ease}',
+      '.mr-segbtn:hover{background:var(--mr-hover);color:var(--mr-fg)}',
+      '.mr-segbtn.mr-on{background:var(--mr-solid);color:var(--mr-accent);font-weight:600;',
+      'box-shadow:inset 0 0 0 1px var(--mr-accent)}',
+      '.mr-chk{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;',
+      'color:var(--mr-fg2);padding:2px 6px;border-radius:var(--mr-radius);',
+      'transition:background-color .12s ease,color .12s ease}',
+      '.mr-chk:hover{background:var(--mr-hover);color:var(--mr-fg)}',
+      '.mr-chk input{cursor:pointer;margin:0;accent-color:var(--mr-accent)}',
+      '.mr-search{font:inherit;font-size:12px;line-height:1.5;padding:4px 9px;min-width:0;flex:0 1 190px;',
+      'max-width:100%;border:1px solid var(--mr-line2);border-radius:var(--mr-radius);',
+      'background:var(--mr-solid);color:var(--mr-fg);',
+      'transition:border-color .12s ease,box-shadow .12s ease}',
+      '.mr-search::placeholder{color:var(--mr-fg3)}',
+
+      /* ── 按钮三级：主 / 次 / ghost；删除是危险 ghost ── */
+      '.mr-btn{cursor:pointer;font:inherit;font-size:12px;line-height:1.5;padding:5px 12px;white-space:nowrap;',
+      'border:1px solid var(--mr-line2);border-radius:var(--mr-radius);',
+      'background:var(--mr-surface2);color:var(--mr-fg);',
+      'transition:background-color .12s ease,border-color .12s ease,transform .06s ease}',
+      '.mr-btn:hover:not(:disabled){background:var(--mr-hover);border-color:var(--mr-line3)}',
+      '.mr-btn:active:not(:disabled){transform:translateY(1px)}',
+      '.mr-btn:disabled{opacity:.5;cursor:not-allowed}',
+      '.mr-btn-mini{padding:2px 9px;font-size:11px}',
+      '.mr-btn-primary{background:var(--mr-accent);border-color:var(--mr-accent);color:var(--mr-on-accent);font-weight:600}',
+      '.mr-btn-primary:hover:not(:disabled){background:var(--mr-accent);border-color:var(--mr-accent);filter:brightness(1.08)}',
+      '.mr-btn-ghost{background:transparent;border-color:transparent;color:var(--mr-fg2)}',
+      '.mr-btn-ghost:hover:not(:disabled){background:var(--mr-hover);border-color:var(--mr-line);color:var(--mr-fg)}',
+      '.mr-btn-danger{color:var(--mr-bad)}',
+      '.mr-btn-danger:hover:not(:disabled){background:var(--mr-danger-hover);border-color:var(--mr-bad);color:var(--mr-bad)}',
+      '.mr-btn:focus-visible,.mr-segbtn:focus-visible,.mr-search:focus-visible,',
+      '.mr-input:focus-visible,.mr-textarea:focus-visible,.mr-ch:focus-visible{',
+      'outline:2px solid var(--mr-accent);outline-offset:1px}',
+
+      /* ── 状态药丸：统一组件，色相之外还有形状和文字 ── */
+      '.mr-pill{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:1px 8px;',
+      'border-radius:999px;border:1px solid var(--mr-line2);background:var(--mr-surface2);',
+      'color:var(--mr-fg2);font-size:11px;line-height:1.65;white-space:nowrap}',
+      '.mr-pill-txt{min-width:0;overflow:hidden;text-overflow:ellipsis}',
+      '.mr-pill-dot{width:6px;height:6px;flex:none;border-radius:50%;background:currentColor}',
+      '.mr-pill-good{color:var(--mr-good);border-color:var(--mr-good);background:rgba(21,128,61,.1);',
+      'background:color-mix(in srgb,var(--mr-good) 12%,transparent)}',
+      '.mr-pill-good .mr-pill-dot{background:var(--mr-good)}',
+      '.mr-pill-accent{color:var(--mr-accent);border-color:var(--mr-accent);background:rgba(37,99,235,.1);',
+      'background:color-mix(in srgb,var(--mr-accent) 12%,transparent)}',
+      '.mr-pill-accent .mr-pill-dot{background:var(--mr-accent);box-shadow:0 0 0 2px rgba(37,99,235,.25);',
+      'box-shadow:0 0 0 2px color-mix(in srgb,var(--mr-accent) 25%,transparent)}',
+      '.mr-pill-warn{color:var(--mr-warn);border-color:var(--mr-warn);background:rgba(180,83,9,.1);',
+      'background:color-mix(in srgb,var(--mr-warn) 12%,transparent)}',
+      '.mr-pill-warn .mr-pill-dot{background:transparent;box-shadow:inset 0 0 0 1.5px var(--mr-warn)}',
+      '.mr-pill-bad{color:var(--mr-bad);border-color:var(--mr-bad);background:rgba(185,28,28,.1);',
+      'background:color-mix(in srgb,var(--mr-bad) 12%,transparent)}',
+      '.mr-pill-bad .mr-pill-dot{border-radius:1px;transform:rotate(45deg);background:var(--mr-bad)}',
+      '.mr-pill-muted .mr-pill-dot{width:6px;height:2px;border-radius:1px;background:var(--mr-fg3)}',
+
+      /* ── 路由卡：surface + 1px 边框 + e1，hover 才升 e2 ── */
+      '.mr-routes{display:flex;flex-direction:column;gap:10px}',
+      '.mr-route{display:flex;flex-direction:column;gap:8px;padding:12px 13px 13px;',
+      'border-radius:var(--mr-radius-lg);border:1px solid var(--mr-line);background:var(--mr-surface);',
+      'box-shadow:var(--mr-e1);container-type:inline-size;',
+      'transition:border-color .16s ease,box-shadow .16s ease}',
+      '.mr-route:hover{border-color:var(--mr-line2);box-shadow:var(--mr-e2)}',
+      '.mr-rhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+      '.mr-id{font-family:var(--mr-mono);font-size:13px;font-weight:650;letter-spacing:.01em;',
+      'min-width:0;overflow-wrap:anywhere}',
+      '.mr-ractions{display:flex;align-items:center;gap:4px;margin-left:auto;flex:none}',
+      '.mr-rmeta{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap}',
+      '.mr-meta-txt{font-size:11.5px;line-height:1.6;color:var(--mr-fg2);min-width:0;overflow-wrap:anywhere}',
+      '.mr-foot{border-top:1px dashed var(--mr-line);padding-top:8px;font-size:11.5px;color:var(--mr-fg3)}',
+
+      /* ── 链行：22px | minmax(0,1fr) | auto，序号圆点兼拖拽把手，左侧贯穿竖线 ── */
+      '.mr-chain{position:relative;list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}',
+      '.mr-chain::before{content:"";position:absolute;left:11px;top:12px;bottom:12px;width:1px;',
+      'background:var(--mr-line2);pointer-events:none}',
+      '.mr-ch{position:relative;display:grid;grid-template-columns:22px minmax(0,1fr) minmax(0,auto) auto;',
+      'align-items:center;gap:0 10px;padding:5px 8px 5px 0;border-radius:var(--mr-radius);',
+      'border:1px solid transparent;background:transparent;',
+      'transition:background-color .12s ease,border-color .12s ease}',
+      '.mr-ch:hover{background:var(--mr-hover)}',
+      '.mr-idx{position:relative;z-index:1;width:22px;height:22px;display:flex;align-items:center;',
+      'justify-content:center;border-radius:50%;border:1px solid var(--mr-line3);',
+      'background:var(--mr-surface),var(--mr-solid);color:var(--mr-fg2);',
+      'font-size:10.5px;font-weight:650;font-variant-numeric:tabular-nums;cursor:grab;user-select:none}',
+      '.mr-ch:active .mr-idx{cursor:grabbing}',
+      '.mr-ch.mr-cool .mr-idx{border-style:dashed;border-color:var(--mr-warn);color:var(--mr-warn)}',
+      '.mr-ch.mr-dead .mr-idx{border-color:var(--mr-bad);color:var(--mr-bad);font-weight:700}',
+      '.mr-ch.mr-pref .mr-idx{border-color:var(--mr-good);color:var(--mr-good)}',
+      '.mr-ch:first-child .mr-idx{border-color:var(--mr-accent);color:var(--mr-accent)}',
+      '.mr-ch.mr-drag{opacity:.45}',
+      '.mr-ch.mr-over{border-color:var(--mr-accent);box-shadow:inset 0 0 0 1px var(--mr-accent)}',
+      '.mr-chmain{display:flex;align-items:baseline;gap:2px 8px;flex-wrap:wrap;min-width:0}',
+      '.mr-key{font-family:var(--mr-mono);font-size:12.5px;line-height:1.5;min-width:0;',
+      'overflow-wrap:anywhere;color:var(--mr-fg)}',
+      '.mr-ch:first-child .mr-key{font-weight:600}',
+      '.mr-ch.mr-cool .mr-key{color:var(--mr-fg2)}',
+      '.mr-eff{font-size:11px;line-height:1.5;color:var(--mr-fg2);min-width:0;overflow-wrap:anywhere}',
+      '.mr-chstate{display:flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0;justify-self:end}',
+      '.mr-chacts{display:flex;align-items:center;justify-content:flex-end;gap:2px;flex-wrap:wrap}',
+      '.mr-ch.mr-off{opacity:.66}',
+      '.mr-ch.mr-off .mr-key{text-decoration:line-through}',
+      '.mr-ch.mr-off .mr-idx{border-style:dashed}',
+      '.mr-addch{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:4px 8px 6px 0}',
+      '.mr-addch .mr-addsel{flex:1 1 200px;min-width:0;max-width:100%}',
+
+      /* ── 空态 / 骨架 / 错误态 ── */
+      '.mr-empty{display:flex;flex-direction:column;align-items:center;gap:6px;padding:28px 16px;',
+      'text-align:center;border-radius:var(--mr-radius-lg);border:1px dashed var(--mr-line2);',
+      'background:var(--mr-surface)}',
+      '.mr-empty-ico{width:34px;height:34px;display:flex;align-items:center;justify-content:center;',
+      'border-radius:10px;border:1px solid var(--mr-line);background:var(--mr-surface2);color:var(--mr-fg2)}',
+      '.mr-empty-t{font-size:13.5px;font-weight:650;line-height:1.4}',
+      '.mr-empty-d{font-size:12px;line-height:1.6;color:var(--mr-fg2);max-width:46ch;margin-bottom:4px}',
+      '.mr-skel{display:flex;flex-direction:column;gap:8px;padding:12px 13px;',
+      'border-radius:var(--mr-radius-lg);border:1px solid var(--mr-line);background:var(--mr-surface)}',
+      '.mr-skel i{display:block;height:10px;border-radius:6px;',
+      'background:linear-gradient(90deg,var(--mr-surface2),var(--mr-hover),var(--mr-surface2));',
+      'background-size:200% 100%;animation:mr-shimmer 1.4s ease-in-out infinite}',
+      '.mr-skel .mr-skel-short{width:46%}',
+      '@keyframes mr-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}',
+      '.mr-err{display:flex;flex-direction:column;gap:8px;padding:14px 16px;',
+      'border-radius:var(--mr-radius-lg);border:1px solid var(--mr-bad);background:var(--mr-danger-hover)}',
+      '.mr-err-head{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:650;color:var(--mr-bad)}',
+      '.mr-err-body{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--mr-fg2)}',
+      '.mr-code{font-family:var(--mr-mono);font-size:11px;padding:1px 7px;border-radius:6px;',
+      'border:1px solid var(--mr-bad);color:var(--mr-bad);background:var(--mr-solid)}',
+      '.mr-err-actions{display:flex;gap:8px}',
+
+      /* ── Toast：fixed 右下角，不顶开页面 ── */
+      '.mr-toast{position:fixed;right:16px;bottom:16px;z-index:40;display:flex;align-items:flex-start;gap:8px;',
+      'max-width:min(420px,calc(100vw - 32px));padding:9px 12px;border-radius:10px;',
+      'border:1px solid var(--mr-line2);background:var(--mr-solid);box-shadow:var(--mr-e2);',
+      'color:var(--mr-fg);font-size:12px;line-height:1.5}',
+      '.mr-toast-bad{border-color:var(--mr-bad);color:var(--mr-bad)}',
+
+      /* ── 新建路由表单 ── */
+      '.mr-form{display:flex;flex-direction:column;gap:10px;margin:0;padding:12px 14px 13px;',
+      'border-radius:var(--mr-radius-lg);border:1px solid var(--mr-line);background:var(--mr-surface);',
+      'box-shadow:var(--mr-e1)}',
+      '.mr-formhead{display:flex;align-items:center;gap:8px;padding-bottom:9px;border-bottom:1px solid var(--mr-line)}',
+      '.mr-formtitle{font-size:12.5px;font-weight:650;letter-spacing:.02em}',
+      '.mr-formrow{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap}',
+      '.mr-form>.mr-formrow:last-child{border-top:1px dashed var(--mr-line);padding-top:10px}',
+      '.mr-field{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 190px}',
+      '.mr-flabel{font-size:11px;letter-spacing:.02em;color:var(--mr-fg2);white-space:nowrap}',
+      '.mr-input,.mr-textarea{font:inherit;font-size:12px;line-height:1.5;padding:5px 9px;',
+      'border-radius:var(--mr-radius);border:1px solid var(--mr-line2);',
+      'background:var(--mr-solid);color:var(--mr-fg);',
+      'min-width:0;max-width:100%;transition:border-color .12s ease,box-shadow .12s ease}',
+      '.mr-input{flex:0 1 220px}',
+      '.mr-field .mr-input{width:100%;flex:1 1 auto}',
+      '.mr-textarea{width:100%;resize:vertical;min-height:76px;line-height:1.6;',
+      'font-family:var(--mr-mono);font-size:11.5px}',
+      '.mr-input:focus,.mr-textarea:focus{outline:none;border-color:var(--mr-accent);',
+      'box-shadow:0 0 0 2px var(--dsw-alias-interactive-bg-hover,rgba(37,99,235,.18))}',
+
+      '.mr-rail-icon{display:block;flex:none}',
+      '.mr-panel::-webkit-scrollbar{width:10px;height:10px}',
+      '.mr-panel::-webkit-scrollbar-thumb{border:2px solid transparent;border-radius:999px;',
+      'background:var(--dsw-alias-scrollbar-bg-l2,rgba(127,127,127,.3));background-clip:content-box}',
+      '.mr-panel::-webkit-scrollbar-thumb:hover{',
+      'background:var(--dsw-alias-scrollbar-hover-l2,rgba(127,127,127,.46));background-clip:content-box}',
+
+      /* ── 窄宽：容器查询优先（面板窄不窄，看的是面板本身，不是视口） ── */
+      '@container (max-width:560px){',
+      '.mr-hero{gap:10px}',
+      '.mr-stats{order:3;flex:1 1 100%}',
+      '.mr-stat{flex:1 1 0;min-width:0}',
+      '.mr-hero-actions{order:4;margin-left:0;flex:1 1 100%}',
+      '.mr-hero-actions .mr-btn{flex:1 1 auto}',
+      '.mr-crow{align-items:flex-start}',
+      '.mr-search{flex:1 1 100%}',
+      '.mr-ractions{margin-left:0;flex:1 1 100%}',
+      '.mr-chstate{flex-wrap:wrap;row-gap:4px}',
+      '.mr-chstate .mr-pill{white-space:normal;text-align:right}',
+      '}',
+
+      /* 元行里的「对外档位」是个按钮：看起来像 pill，点开是编辑器。 */
+      '.mr-metabtn{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:1px 8px;',
+      'border:1px solid var(--mr-line);border-radius:999px;background:transparent;color:var(--mr-fg3);',
+      'font:inherit;font-size:11.5px;line-height:1.7;cursor:pointer;transition:border-color .15s,color .15s,background .15s}',
+      '.mr-metabtn:hover{border-color:var(--mr-accent);color:var(--mr-fg1);background:var(--mr-accent-soft)}',
+      '.mr-metabtn:focus-visible{outline:2px solid var(--mr-accent);outline-offset:1px}',
+      '.mr-metabtn-ico{font-style:normal;font-size:10px;opacity:.65}',
+
+      /* 通道行上的「档位设定」标记。 */
+      '.mr-polmark{flex:none;padding:0 6px;border-radius:6px;font-size:10.5px;line-height:1.7;',
+      'background:var(--mr-accent-soft);color:var(--mr-accent);white-space:nowrap}',
+
+      /* 弹窗：一个 scrim + 一张卡，卡片自己滚动，头部和底部不动。 */
+      '.mr-scrim{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;',
+      'padding:24px;background:rgba(8,10,14,.42);backdrop-filter:blur(2px);animation:mr-fade .12s ease-out}',
+      '.mr-modal{display:flex;flex-direction:column;width:min(560px,100%);max-height:min(78vh,720px);',
+      'border:1px solid var(--mr-line);border-radius:14px;background:var(--mr-bg1);',
+      'box-shadow:0 18px 48px rgba(0,0,0,.28);overflow:hidden;animation:mr-rise .16s ease-out}',
+      '.mr-modalhead{display:flex;align-items:center;gap:10px;padding:14px 16px 10px;border-bottom:1px solid var(--mr-line)}',
+      '.mr-modaltitle{flex:1 1 auto;min-width:0;font-size:13px;font-weight:600;color:var(--mr-fg1);',
+      'overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.mr-x{flex:none;width:26px;height:26px;display:flex;align-items:center;justify-content:center;',
+      'border:1px solid transparent;border-radius:8px;background:transparent;color:var(--mr-fg3);',
+      'font-size:16px;line-height:1;cursor:pointer}',
+      '.mr-x:hover{border-color:var(--mr-line);color:var(--mr-fg1);background:var(--mr-bg2)}',
+      '.mr-modalbody{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:14px 16px}',
+      '.mr-modalfoot{flex:none;padding:10px 16px 14px;border-top:1px solid var(--mr-line);background:var(--mr-bg2)}',
+      '.mr-footrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+      '.mr-hint{font-size:11.5px;line-height:1.6;color:var(--mr-fg3)}',
+      '.mr-warnbox{padding:10px 12px;border:1px solid var(--mr-warn-line,var(--mr-line));border-radius:10px;',
+      'background:var(--mr-warn-soft,rgba(214,158,46,.1));color:var(--mr-fg2);font-size:12px;line-height:1.6}',
+
+      /* 档位筹码：点一下切换，数字是「有几条通道接受这一档」。 */
+      '.mr-chiprow{display:flex;flex-wrap:wrap;gap:7px}',
+      '.mr-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;',
+      'border:1px solid var(--mr-line);background:var(--mr-bg2);color:var(--mr-fg2);',
+      'font:inherit;font-size:12px;line-height:1.5;cursor:pointer;transition:all .14s}',
+      '.mr-chip:hover{border-color:var(--mr-accent);color:var(--mr-fg1)}',
+      '.mr-chip:focus-visible{outline:2px solid var(--mr-accent);outline-offset:1px}',
+      '.mr-chip-on{border-color:var(--mr-accent);background:var(--mr-accent-soft);color:var(--mr-accent);font-weight:600}',
+      '.mr-chipn{font-style:normal;font-size:10px;opacity:.6;font-variant-numeric:tabular-nums}',
+
+      /* 别名表：一行 = 对外名字 → 通道自己的档位名。 */
+      '.mr-aliasbox{display:flex;flex-direction:column;gap:6px;flex:1 1 auto;min-width:0}',
+      '.mr-aliasrow{display:flex;align-items:center;gap:6px;min-width:0}',
+      '.mr-aliasrow .mr-input{flex:1 1 0;min-width:0}',
+      '.mr-arrow{flex:none;color:var(--mr-fg3);font-size:11px}',
+      '@keyframes mr-fade{from{opacity:0}to{opacity:1}}',
+      '@keyframes mr-rise{from{opacity:0;transform:translateY(6px) scale(.99)}to{opacity:1;transform:none}}',
+      '@media (max-width:560px){',
+      '.mr-panel{padding:12px 12px 48px}',
+      '.mr-scrim{padding:12px}',
+      '.mr-modal{max-height:86vh}',
+      '}',
+      '@media (prefers-reduced-motion:reduce){',
+      '.mr-panel *{transition:none;animation:none}',
+      '}',
+    ].join('')
+
+    /* 一次性注入：重载时先摘掉旧节点，避免样式越叠越多。 */
+    if (typeof document !== 'undefined') {
+      try {
+        var stale = document.querySelector('style[data-plugin="dsh-joint-model-picker"]')
+        if (stale !== null && stale.parentNode) stale.parentNode.removeChild(stale)
+        var style = document.createElement('style')
+        style.setAttribute('data-plugin', 'dsh-joint-model-picker')
+        style.textContent = CSS
+        document.head.appendChild(style)
+      } catch (err) {
+        // 无 document（离线探针）或 head 不可写：样式缺失不影响功能
+      }
+    }
+
+    /* ================================================================== *
+     * 槽位
+     * ================================================================== */
+
+    var inject = ['slots']
+
+    /**
+     * The optional sidebar seat.
+     *
+     * The panel's home is the Settings dialog (`settings.section`). The sidebar
+     * icon is a convenience the person switches on from inside the panel, so
+     * the seat has to be mountable and removable at runtime instead of being
+     * decided once at module load.
+     */
+    var sidebarSeat = { ctx: null, dispose: null }
+
+    function mountSidebarSeat() {
+      var ctx = sidebarSeat.ctx
+      if (sidebarSeat.dispose !== null || !ctx) return
+      sidebarSeat.dispose = ctx.slots.inject('main', function () {
+        return ctx.slots.inject('sidebar.panellist', function () {
+          var disposeMain = ctx.slots.register({ name: 'main', key: PANEL_ID }, RouterPanel)
+          var disposeIcon
+          try {
+            disposeIcon = ctx.slots.register({
+              name: 'sidebar.panellist',
+              id: PANEL_ID,
+              order: 42,
+              label: function () { return '联合模型选择器' },
+            }, RailIcon)
+          } catch (err) {
+            disposeMain()
+            throw err
+          }
+          return function () {
+            if (disposeIcon) disposeIcon()
+            disposeMain()
+          }
+        })
+      })
+    }
+
+    function unmountSidebarSeat() {
+      if (sidebarSeat.dispose === null) return
+      try { sidebarSeat.dispose() } catch (err) { /* already disposed */ }
+      sidebarSeat.dispose = null
+    }
+
+    function setSidebarSeat(enabled) {
+      if (enabled) mountSidebarSeat()
+      else unmountSidebarSeat()
+    }
+
+    function warnClient(ctx, message) {
+      try {
+        if (ctx && typeof ctx.logger === 'function') {
+          var log = ctx.logger(PANEL_ID)
+          if (log && typeof log.warn === 'function') {
+            log.warn(message)
+            return
+          }
+        }
+      } catch (err) {
+        // 落到 console
+      }
+      try { console.warn('[joint-model-picker] ' + message) } catch (err) { /* 无 console */ }
+    }
+
+    function apply(ctx) {
+      if (!ctx || !ctx.slots || typeof ctx.slots.inject !== 'function') {
+        warnClient(ctx, 'slots service is missing; the panel stays unmounted')
+        return
+      }
+
+      sidebarSeat.ctx = ctx
+
+      // 主入口：设置 → 联合模型选择器。常驻，不受侧栏开关影响。
+      ctx.slots.inject('settings.section', function () {
+        return ctx.slots.register({
+          name: 'settings.section',
+          id: PANEL_ID,
+          order: 60,
+          label: function () { return '联合模型选择器' },
+        }, RouterPanel)
+      })
+
+      // 侧栏入口是可选装饰：读一次路由表，只有显式打开时才挂载。
+      api('/api/state').then(function (data) {
+        if (data && data.options && data.options.showInSidebar === true) mountSidebarSeat()
+        else unmountSidebarSeat()
+      }).catch(function () { /* 读不到就按默认（不占侧栏）处理 */ })
+    }
+
+    return {
+      inject: inject,
+      apply: apply,
+      __internals: {
+        reorder: reorder,
+        effortLabel: effortLabel,
+        pickerModeOf: pickerModeOf,
+        pickerHint: pickerHint,
+        sortRoutes: sortRoutes,
+        filterRoutes: filterRoutes,
+        counts: counts,
+        unionEfforts: unionEfforts,
+        effortSupport: effortSupport,
+        PublishDialog: PublishDialog,
+        PolicyDialog: PolicyDialog,
+        MergeDialog: MergeDialog,
+        apiBase: API_BASE,
+        panelId: PANEL_ID,
+      },
+    }
+  },
+})

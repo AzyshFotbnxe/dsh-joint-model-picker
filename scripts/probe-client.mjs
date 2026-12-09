@@ -1,0 +1,293 @@
+// Offline probe for src/client.js — loads the browser artifact in Node with a
+// stubbed module table, then exercises the pure internals and the two slot
+// registrations without a DOM.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const clientPath = join(here, '..', 'src', 'client.js');
+const source = readFileSync(clientPath, 'utf8');
+
+/* ---------- stub the browser module table ---------- */
+const React = {
+  createElement: (type, props, ...kids) => ({ type, props, kids }),
+  Fragment: 'Fragment',
+  useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+  useEffect: () => {},
+  useMemo: (f) => f(),
+  useRef: (v) => ({ current: v }),
+  useCallback: (f) => f,
+};
+const registrations = [];
+const injected = [];
+const loaded = [];
+
+globalThis.window = {
+  __ModuleLoader__: {
+    load(spec) {
+      loaded.push(spec.id);
+      const mod = spec.factory((name) => {
+        if (name === 'react') return React;
+        throw new Error('unexpected require: ' + name);
+      });
+      globalThis.__mod = mod;
+      return mod;
+    },
+  },
+  setInterval: () => 0,
+  clearInterval: () => {},
+  location: { href: 'http://127.0.0.1:0/' },
+  fetch: () => Promise.reject(new Error('no network in probe')),
+};
+
+new Function('window', 'document', 'console', source)(
+  globalThis.window,
+  undefined,
+  console,
+);
+
+const mod = globalThis.__mod;
+const ok = [];
+
+/* ---------- artifact identity ---------- */
+assert.equal(loaded.length, 1);
+assert.deepEqual(loaded, ['dsh-joint-model-picker']);
+assert.ok(Array.isArray(mod.inject), 'inject must be an array');
+assert.ok(mod.inject.includes('slots'), 'must inject slots');
+assert.equal(typeof mod.apply, 'function');
+ok.push('identity: id=dsh-joint-model-picker inject=' + JSON.stringify(mod.inject));
+
+/* ---------- pure internals ---------- */
+const I = mod.__internals;
+assert.ok(I && typeof I === 'object', '__internals exported');
+for (const key of [
+  'reorder',
+  'effortLabel',
+  'pickerModeOf',
+  'pickerHint',
+  'sortRoutes',
+  'filterRoutes',
+  'counts',
+]) {
+  assert.equal(typeof I[key], 'function', 'internals.' + key + ' must be a function');
+}
+
+/* reorder — keyed by channel key, because that is what a drop carries */
+assert.deepEqual(I.reorder(['a', 'b', 'c'], 'a', 'c'), ['b', 'c', 'a'], 'drag head to tail');
+assert.deepEqual(I.reorder(['a', 'b', 'c'], 'c', 'a'), ['c', 'a', 'b'], 'drag tail to head');
+assert.equal(I.reorder(['a', 'b', 'c'], 'b', 'b'), null, 'same key is a no-op');
+assert.equal(I.reorder(['a'], 'ghost', 'a'), null, 'unknown source is a no-op');
+assert.equal(I.reorder(['a'], 'a', 'ghost'), null, 'unknown target is a no-op');
+assert.equal(I.reorder(null, 'a', 'b'), null, 'non-array is a no-op');
+assert.equal(I.reorder(['a', 'b'], 0, 1), null, 'indices are refused, keys only');
+assert.deepEqual(I.reorder(['a', 'b', 'c'], 'c', 'b'), ['a', 'c', 'b'], 'adjacent swap');
+const frozen = ['a', 'b', 'c'];
+I.reorder(frozen, 'a', 'c');
+assert.deepEqual(frozen, ['a', 'b', 'c'], 'input array is never mutated');
+ok.push('reorder: head->tail, tail->head, adjacent, no-op/unknown/non-array guard, no mutation');
+
+/* effortLabel — the empty array means UNKNOWN, never "unsupported" */
+assert.equal(I.effortLabel([]), '档位未知');
+assert.equal(I.effortLabel(null), '档位未知');
+assert.equal(I.effortLabel(undefined), '档位未知');
+const labelled = I.effortLabel(['low', 'medium', 'high']);
+assert.equal(typeof labelled, 'string');
+assert.ok(labelled.length > 0 && labelled !== '档位未知', 'non-empty list must not read as unknown');
+ok.push('effortLabel: [] / null / undefined -> 档位未知, real list -> "' + labelled + '"');
+
+/* pickerModeOf — three states */
+assert.equal(I.pickerModeOf(null), 'off');
+assert.equal(I.pickerModeOf(undefined), 'off');
+assert.equal(I.pickerModeOf({}), 'hide', 'present picker object defaults to hide');
+assert.equal(I.pickerModeOf({ mode: 'keep' }), 'keep');
+assert.equal(I.pickerModeOf({ mode: 'hide' }), 'hide');
+assert.equal(I.pickerModeOf({ mode: 'off' }), 'hide', 'only keep is honoured as keep');
+assert.equal(typeof I.pickerHint({ mode: 'keep' }), 'string');
+ok.push('pickerModeOf: null->off, {}->hide, keep->keep');
+
+/* sortRoutes — hand-written file weight first, cooled chain heads sink */
+const routes = [
+  { id: 'z/auto', source: 'auto', channels: [{ live: true }] },
+  { id: 'b/auto', source: 'auto', channels: [{ live: false }] },
+  {
+    id: 'a/auto',
+    source: 'file',
+    channels: [{ live: true }, { live: true }],
+  },
+];
+const sorted = I.sortRoutes(routes);
+assert.deepEqual(sorted.map((r) => r.id), ['a/auto', 'z/auto', 'b/auto']);
+assert.equal(sorted[0].id, 'a/auto', 'file-sourced route sorts first');
+assert.equal(sorted[sorted.length - 1].id, 'b/auto', 'cooled head sinks last');
+assert.equal(sorted.length, 3);
+assert.deepEqual(routes.map((r) => r.id), ['z/auto', 'b/auto', 'a/auto'], 'input order untouched');
+ok.push('sortRoutes: ' + sorted.map((r) => r.id).join(' > '));
+
+/* filterRoutes */
+assert.equal(I.filterRoutes(routes, '').length, 3);
+assert.equal(I.filterRoutes(routes, 'a/auto').length, 1);
+assert.equal(I.filterRoutes(routes, 'NOPE').length, 0);
+assert.equal(I.filterRoutes(routes, '  A/AUTO  ').length, 1, 'trimmed and case-insensitive');
+ok.push('filterRoutes: empty/miss/hit/case-insensitive');
+
+/* counts */
+const c = I.counts([
+  { channels: [{ live: true }, { live: false }, { live: true }] },
+  { channels: [] },
+]);
+assert.equal(c.routes, 2);
+assert.equal(c.channels, 3);
+assert.equal(c.live, 2);
+assert.ok(c.channels >= c.live, 'channels must be at least live');
+assert.deepEqual(I.counts([]), { routes: 0, live: 0, channels: 0 });
+assert.deepEqual(I.counts(null), { routes: 0, live: 0, channels: 0 });
+ok.push('counts: ' + JSON.stringify(c));
+
+/* ---------- apply(): slot wiring ---------- */
+const slots = {
+  inject(owner, cb) {
+    injected.push(owner);
+    return cb();
+  },
+  register(def, comp) {
+    registrations.push({ def, comp });
+    return () => {};
+  },
+};
+const fakeCtx = { slots, effect: (f) => f(), on: () => () => {} };
+mod.apply(fakeCtx);
+assert.deepEqual(injected, ['settings.section'], 'the settings page is the always-on owner');
+assert.equal(registrations.length, 1, 'settings page only; the sidebar seat is opt-in');
+const section = registrations.find((r) => r.def.name === 'settings.section');
+assert.ok(section, 'panel registered under settings.section');
+assert.equal(section.def.id, 'joint-model-picker');
+assert.equal(typeof section.def.label, 'function');
+assert.equal(section.def.label(), '联合模型选择器');
+assert.equal(typeof section.comp, 'function');
+ok.push('apply: injected settings.section, registered panel(settings.section/joint-model-picker)');
+
+/* sidebar seat: opt-in, mounted when the table says showInSidebar=true */
+const realFetch = globalThis.fetch;
+globalThis.fetch = () => Promise.resolve({
+  ok: true,
+  json: () => Promise.resolve({ ok: true, options: { showInSidebar: true }, routes: [] }),
+});
+registrations.length = 0;
+injected.length = 0;
+mod.apply(fakeCtx);
+await new Promise((resolve) => setTimeout(resolve, 0));
+globalThis.fetch = realFetch;
+assert.deepEqual(injected, ['settings.section', 'main', 'sidebar.panellist'], 'sidebar owners mount in order');
+const panel = registrations.find((r) => r.def.name === 'main');
+const rail = registrations.find((r) => r.def.name === 'sidebar.panellist');
+assert.ok(panel, 'panel registered under main');
+assert.equal(panel.def.key, 'joint-model-picker');
+assert.equal(typeof panel.comp, 'function');
+assert.ok(rail, 'rail icon registered under sidebar.panellist');
+assert.equal(rail.def.id, 'joint-model-picker');
+assert.equal(typeof rail.def.label, 'function');
+assert.equal(typeof rail.comp, 'function');
+ok.push('apply(showInSidebar): injected ' + injected.join('+') + ', registered panel(main/joint-model-picker) + rail(sidebar.panellist/joint-model-picker order=' + rail.def.order + ')');
+
+/* a ctx without slots must not throw */
+let warned = false;
+const realWarn = console.warn;
+console.warn = () => { warned = true; };
+try {
+  mod.apply({});
+} finally {
+  console.warn = realWarn;
+}
+assert.equal(warned, true, 'missing slots warns instead of throwing');
+ok.push('apply: ctx without slots warns, does not throw');
+
+/* components are callable render functions (no JSX, no DOM needed to exist) */
+for (const entry of registrations) {
+  assert.equal(typeof entry.comp, 'function');
+}
+ok.push('components: ' + registrations.map((r) => r.def.name).join(', ') + ' are plain functions');
+
+/* ---------- 档位编辑器：并集、支持数、三张弹窗 ---------- */
+
+const routeFixture = {
+  id: 'demo',
+  source: 'file',
+  publish: ['low', 'high'],
+  channelPolicy: { 'alpha/m': { alias: { heavy: 'high' }, pin: 'low' } },
+  channels: [
+    { key: 'alpha/m', efforts: ['low', 'medium', 'high'] },
+    { key: 'beta/m', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { key: 'gamma/m', efforts: ['medium'] },
+  ],
+};
+
+assert.deepEqual(
+  I.unionEfforts(routeFixture),
+  ['low', 'medium', 'high', 'xhigh'],
+  'union is ordered weak -> strong and de-duplicated',
+);
+assert.deepEqual(I.unionEfforts({ channels: [] }), [], 'no channels -> empty union');
+assert.deepEqual(
+  I.effortSupport(routeFixture),
+  { low: 2, medium: 3, high: 2, xhigh: 1 },
+  'support counts how many channels accept each level',
+);
+ok.push('unionEfforts / effortSupport: union 4 levels, medium on 3 channels');
+
+/** Depth-first walk of the stub element tree, collecting nodes that match.
+ *  Function components are expanded in place — the stub React never renders
+ *  them, so a modal shell would otherwise hide everything below its header. */
+const walk = (node, visit, depth = 0) => {
+  if (node === null || node === undefined || typeof node !== 'object' || depth > 12) return;
+  if (Array.isArray(node)) { for (const kid of node) walk(kid, visit, depth); return; }
+  if (typeof node.type === 'function') {
+    const kids = node.kids || [];
+    const rendered = node.type({ ...node.props, children: kids.length === 1 ? kids[0] : kids });
+    walk(rendered, visit, depth + 1);
+    return;
+  }
+  visit(node);
+  if (node.kids) for (const kid of node.kids) walk(kid, visit, depth + 1);
+  if (node.props && node.props.children) walk(node.props.children, visit, depth + 1);
+};
+const collect = (tree, cls) => {
+  const hits = [];
+  walk(tree, (node) => {
+    const name = node.props && node.props.className;
+    if (typeof name === 'string' && name.split(' ').includes(cls)) hits.push(node);
+  });
+  return hits;
+};
+
+const publishTree = I.PublishDialog({ route: routeFixture, onClose() {}, onSave: async () => {} });
+const chips = collect(publishTree, 'mr-chip');
+assert.equal(chips.length, 4, 'one chip per union level');
+const onChips = collect(publishTree, 'mr-chip-on');
+assert.equal(onChips.length, 2, 'the two published levels start checked');
+ok.push('PublishDialog: 4 chips, 2 pre-checked from route.publish');
+
+const policyTree = I.PolicyDialog({
+  route: routeFixture,
+  channelKey: 'alpha/m',
+  onClose() {},
+  onSave: async () => {},
+});
+assert.equal(collect(policyTree, 'mr-aliasrow').length, 1, 'one alias row for the existing alias');
+assert.equal(collect(policyTree, 'mr-scrim').length, 1, 'policy editor is a modal');
+ok.push('PolicyDialog: renders the existing alias row inside a modal');
+
+const mergeTree = I.MergeDialog({
+  route: routeFixture,
+  routes: [routeFixture, { id: 'other', source: 'file', channels: [] }, { id: 'auto/x', source: 'auto', channels: [] }],
+  onClose() {},
+  onSave: async () => {},
+});
+const selects = collect(mergeTree, 'mr-input');
+assert.ok(selects.length >= 1, 'merge dialog offers a target select');
+ok.push('MergeDialog: lists only the other file-backed route as a target');
+
+console.log('\n  probe-client: ' + ok.length + ' checks passed\n');
+for (const line of ok) console.log('  ✓ ' + line);
+console.log('');

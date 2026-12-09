@@ -1,0 +1,70 @@
+{
+  "provider": "router",
+  "displayName": "联合模型选择器",
+  "probeOnStart": false,
+  "probeModel": "deepseek-v4.1-flash",
+  "probeEffort": "off",
+  "probeTimeoutMs": 60000,
+  "discover": true,
+  "appendDiscovered": true,
+  "includeUndiscovered": true,
+  "maxAutoRoutes": 160,
+  "effortMode": "union",
+  "effortMismatch": "drop",
+  "cooldownMs": 120000,
+  "maxCooldownMs": 1800000,
+  "sticky": true,
+  "providerPriority": [],
+  "denyProviders": [
+    "router"
+  ],
+  "picker": {
+    "mode": "keep",
+    "list": [
+      "router",
+      "dsh-opencode-go",
+      "deepseek-official"
+    ],
+    "alwaysVisible": []
+  },
+  "stripPrefixes": [],
+  "stripSuffixes": [],
+  "routes": {
+    "deepseek-v4.1-flash": {
+      "name": "DeepSeek V4.1 Flash",
+      "description": "同一模型的多条通道；按顺序尝试，前一条失败后一条接上",
+      "chain": [
+        "opencode-go/deepseek-v4.1-flash",
+        "minimax-api/deepseek-v4.1-flash"
+      ],
+      "efforts": {
+        "off": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "high"
+      }
+    },
+    "qwen3.6-max": {
+      "name": "Qwen 3.6 Max",
+      "chain": [
+        "opencode-go/qwen3.6-max"
+      ],
+      "contextWindow": 1000000
+    },
+    "kimi-k2-thinking": {
+      "name": "Kimi K2 Thinking",
+      "chain": [
+        "opencode-go/kimi-k2-thinking"
+      ],
+      "hidden": false
+    }
+  },
+  "visibleModels": [
+    "deepseek-v4.1-flash",
+    "glm-5.3",
+    "kimi-k31",
+    "minimax-m4",
+    "qwen4-max"
+  ]
+}

@@ -1,0 +1,50 @@
+{
+  "name": "dsh-joint-model-picker",
+  "version": "0.1.0",
+  "displayName": "联合模型选择器 Joint Model Picker",
+  "description": "把多个通道的同名模型聚合成一个 provider：只选模型和思考档位，失败自动换通道。路由表是一个可拷贝的 JSON 文件。",
+  "license": "MIT",
+  "author": "YG",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./src/client.js",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "scripts",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": ">=0.2.0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "icon": "./icon.svg",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "llm-provider",
+    "joint-model-picker",
+    "fallback"
+  ]
+}

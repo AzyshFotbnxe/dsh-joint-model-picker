@@ -1,0 +1,3 @@
+- insert:
+    - id: joint-model-picker
+      name: dsh-joint-model-picker
