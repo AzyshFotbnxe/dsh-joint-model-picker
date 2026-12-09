@@ -4,6 +4,14 @@
   "displayName": "联合模型选择器 Joint Model Picker",
   "description": "把多个通道的同名模型聚合成一个 provider：只选模型和思考档位，失败自动换通道。路由表是一个可拷贝的 JSON 文件。",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AzyshFotbnxe/dsh-joint-model-picker.git"
+  },
+  "homepage": "https://github.com/AzyshFotbnxe/dsh-joint-model-picker#readme",
+  "bugs": {
+    "url": "https://github.com/AzyshFotbnxe/dsh-joint-model-picker/issues"
+  },
   "author": "YG",
   "type": "module",
   "main": "src/index.js",

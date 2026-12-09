@@ -34,14 +34,16 @@ ctx.llm.stream({ provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasonin
 
 ## 安装
 
-```bash
-# 1) 放在任何位置都行；这里是工作区里的开发副本
-cd <本目录>
+仓库：<https://github.com/AzyshFotbnxe/dsh-joint-model-picker>
 
-# 2) 离线自测（不需要 DSH 在跑，14 项）
+```bash
+git clone https://github.com/AzyshFotbnxe/dsh-joint-model-picker.git
+cd dsh-joint-model-picker
+
+# 1) 离线自测（不需要 DSH 在跑，28 项）
 node scripts/selftest.mjs
 
-# 3) 装进当前 profile（用绝对路径）
+# 2) 装进当前 profile（用绝对路径）
 #    plugin_manager action=install_bundle target=<本目录绝对路径>
 ```
 
@@ -200,7 +202,7 @@ cp ~/.dsh/joint-model-picker/routes.json /somewhere/routes.json.bak
 scp -r old:/somewhere/dsh-joint-model-picker ./
 mkdir -p ~/.dsh/joint-model-picker
 scp old:/somewhere/routes.json.bak ~/.dsh/joint-model-picker/routes.json   # 可选
-node dsh-joint-model-picker/scripts/selftest.mjs                            # 14 项
+node dsh-joint-model-picker/scripts/selftest.mjs                            # 28 项
 # plugin_manager action=install_bundle target="$PWD/dsh-joint-model-picker"
 # 重启 DSH
 ```
@@ -218,6 +220,8 @@ node dsh-joint-model-picker/scripts/selftest.mjs                            # 14
 它断言的是「和 DSH 的契约」，不是「我的实现内部」——所以宿主升级后用 `node scripts/selftest.mjs` 就能知道要不要改。
 
 `scripts/probe-client.mjs` 用 stub React 把面板组件渲染一遍（15 项），覆盖三个编辑器的结构：档位并集与支持计数、`PublishDialog` 的勾选态、`PolicyDialog` 的别名行、`MergeDialog` 只列文件路由。
+
+`scripts/verify-sticky.mjs` 拿**真实**的 `~/.dsh/joint-model-picker/routes.json` 跑 8 项，验证 `stickyScope: "session"` 端到端成立：两个会话各自记住自己的通道、没记忆的会话仍从链首开始、TTL 过期回落 `lastGood`、冷却中的通道即使被会话记住也跳过、切回 `global` 时忽略会话记忆。它只读真实路由表、状态写到临时目录，不会碰你的 `state.json`。
 
 `scripts/preview.mjs` 起一个 7711 端口的小服务，用 stub 状态把独立页面渲染出来（`?open=publish|policy|merge` 会自动点开对应弹窗），改完 UI 不用装插件就能看效果。
 
