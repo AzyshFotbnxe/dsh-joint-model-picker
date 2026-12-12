@@ -2769,6 +2769,7 @@ window.__ModuleLoader__.load({
         MergeDialog: MergeDialog,
         RestoreDialog: RestoreDialog,
         RouterPanel: RouterPanel,
+        CSS: CSS,
         apiBase: API_BASE,
         panelId: PANEL_ID,
       },

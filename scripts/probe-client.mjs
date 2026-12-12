@@ -394,6 +394,16 @@ assert.ok(flatCss.includes('.mr-chip-on'), 'the active chip is visually marked')
 assert.ok(!source.includes('setOnlyProblems'), 'the old boolean filter is gone, leaving one source of truth');
 ok.push('Problem strip: cross-route tally, one-click filter, jump to first hit');
 
+/* 一套样式：状态页不再自带令牌与组件规则，直接引用面板的样式表。
+   这是「面板改了、页面没跟上」这类漂移的唯一根治办法。 */
+assert.ok(!/--mr-[a-z0-9-]+\s*:/.test(dashboardSource), 'dashboard.mjs must not declare a single --mr-* token of its own');
+assert.ok(dashboardSource.includes("from './client.js'") === false, 'the page must not import the browser artifact as a module');
+assert.ok(dashboardSource.includes('__internals.CSS'), 'the page reads the panel sheet out of __internals.CSS');
+assert.equal(typeof mod.__internals.CSS, 'string', 'client.js exposes its stylesheet');
+assert.ok(mod.__internals.CSS.length > 20000, 'the shared sheet is the real one, not a stub');
+assert.ok(dashboardSource.includes('const PAGE_CSS'), 'only a page shell is written next to the shared sheet');
+ok.push('Shared stylesheet: the status page inlines client.js __internals.CSS, and declares no tokens of its own');
+
 console.log('\n  probe-client: ' + ok.length + ' checks passed\n');
 for (const line of ok) console.log('  ✓ ' + line);
 console.log('');

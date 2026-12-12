@@ -247,6 +247,14 @@ routes:
 
 导入会逐条校验：`routes` 必须是对象、每条必须有数组 `chain`、每个 entry 必须是 `provider/model` 形态。不合法就整份拒掉并说明是哪一条哪一位，不会写出半张表。
 
+## 页面与面板是同一套样式
+
+`http://127.0.0.1:<端口>/joint-model-picker` 是一张**只读状态页**：路由/通道/探测通过/永久失效/已禁用/冷却中的六个数字，按错误码分组的问题清单，以及五个只读接口的直达链接。编辑只有一处——DSH 面板（侧栏「面板」→ 联合模型选择器，或 设置 → 模型路由）。
+
+为什么页面不做编辑器：DSH 给浏览器产物的 React 来自宿主模块表（`ui-plugin.md` 原话：*React comes from the browser module table; no duplicate React installation, CDN script, or UMD search is needed*），所以这个模块自己吐出的 HTML 页面拿不到 React，也就没法复用面板的组件。此前这里写过一整套手搓 DOM 的第二套界面，1585 行，和面板在十几个细节上不一致。
+
+现在的做法：页面在服务端把 `client.js` 求值一次（stub 掉 `window`/`document`/`react`），取 `__internals.CSS` 作为自己的样式表，再只追加十几行 `.mr-page-*` 外壳规则。令牌、颜色、字号、间距全部来自面板那一份，**样式不可能再漂**。`scripts/probe-client.mjs` 把这件事钉成契约：`dashboard.mjs` 里出现任何一个 `--mr-*:` 声明都会失败。
+
 ## 写盘失败会说出来
 
 `persistRoutes()` 以前把写失败吞成一行日志，面板照样弹「已保存」，重启后全部回滚。现在失败记在 `store.lastWriteError` 上，随 `/api/state` 回到面板，弹一次红色提示：`写不进 routes.json：<原因>`。看着成功、实际没落盘，是这类工具最难查的故障。

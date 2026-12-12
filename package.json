@@ -1,6 +1,6 @@
 {
   "name": "dsh-joint-model-picker",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "displayName": "联合模型选择器 Joint Model Picker",
   "description": "把多个通道的同名模型聚合成一个 provider：只选模型和思考档位，失败自动换通道。路由表是一个可拷贝的 JSON 文件。",
   "license": "MIT",
