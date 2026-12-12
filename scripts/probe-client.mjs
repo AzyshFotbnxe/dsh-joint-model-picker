@@ -328,6 +328,24 @@ assert.ok(/\.mr-chev\{\}/.test(source) === false && source.includes('.mr-chev{')
 assert.ok(source.includes('.mr-folded'), 'a folded card has its own class');
 ok.push('Panel: fold / probe-all / clean-invalid wired to the new endpoints');
 
+/* ---------- bulk selection, global-disabled list, import/restore, write failure ---------- */
+assert.ok(source.includes("'/api/channels/bulk'"), 'bulk actions go through one endpoint');
+assert.ok(source.includes('.mr-pick{'), 'the per-row checkbox is styled');
+assert.ok(source.includes('.mr-bulk'), 'the bulk bar is styled');
+assert.ok(source.includes('清空选择'), 'the bulk bar can be cleared');
+assert.ok(source.includes('mr-globaloff'), 'globally disabled channels get their own list');
+assert.ok(source.includes('全局已禁用'), 'that list is labelled');
+assert.ok(source.includes('/api/backups'), 'snapshots are listed from the panel');
+assert.ok(source.includes('/api/import'), 'a table can be imported from the panel');
+assert.ok(source.includes('/api/restore'), 'a snapshot can be restored from the panel');
+assert.ok(source.includes('writeError'), 'a failed write surfaces in the panel');
+ok.push('Panel: bulk selection, global-disabled list, import/restore, write-error toast');
+
+/* one POST for a whole selection — the ordering trap is worth stating once */
+const bulkCaller = source.slice(source.indexOf("write('/api/channels/bulk'"), source.indexOf("write('/api/channels/bulk'") + 260);
+assert.ok(bulkCaller.includes('keys: keys') || bulkCaller.includes('keys: [key]'), 'bulk sends the whole key list');
+ok.push('Bulk: one request carries every selected key');
+
 const dashboardSource = readFileSync(new URL('../src/dashboard.mjs', import.meta.url), 'utf8');
 for (const endpoint of ["'/api/collapse'", "'/api/health'", "'/api/chain/sort'", 'applyRouteCollapse', 'applyChainSort', 'probeAllChannels']) {
   assert.ok(dashboardSource.includes(endpoint), `the server side must implement ${endpoint}`);

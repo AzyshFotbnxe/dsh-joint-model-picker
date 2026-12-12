@@ -877,6 +877,60 @@ async function main() {
     assert.equal((await router2.store.table()).has('orphan-model'), false)
   })
 
+  await check('removeChannels: a chain key stays removed after the table rebuilds', async () => {
+    // The regression M4 found: deleting a channel only spliced it out of the
+    // chain, and `appendDiscovered` put it straight back on the next rebuild —
+    // the panel said "已删除" and the channel kept answering.
+    const { store } = await makeRouter({
+      options: { discover: true, appendDiscovered: true },
+      routes: { m1: { name: 'm1', chain: ['p1/m1', 'p2/m1'] } },
+    })
+    const removed = store.removeChannels(['p1/m1'])
+    assert.equal(removed.channels, 1, 'one channel left the chain')
+    store.invalidate()
+    const table = await store.table()
+    const route = table.get('m1')
+    assert.deepEqual(route.chain.map(entry => entry.raw ?? `${entry.provider}/${entry.model}`), ['p2/m1'],
+      'the deleted channel must not be re-appended from the catalog')
+  })
+
+  await check('table: a hidden route leaves the picker but still dispatches', async () => {
+    // `hidden` used to be read as "drop the row", which turned a hidden route
+    // into UNKNOWN_ROUTE at dispatch time. It must only leave the picker.
+    channels.clear()
+    channels.set('p1', { models: [{ id: 'm1', name: 'm1' }], run: async function* () {} })
+    const { adapter, store } = await makeRouter({
+      options: { discover: true, includeUndiscovered: false },
+      routes: { m1: { name: 'm1', chain: ['p1/m1'], hidden: true } },
+    })
+    const table = await store.table()
+    assert.equal(table.get('m1')?.hidden, true, 'the row survives with its hidden flag')
+    const { candidates } = await store.candidates('m1')
+    assert.equal(candidates.length, 1, 'a hidden route still has its chain')
+    const listed = await adapter.listModels('router')
+    assert.equal(listed.some(entry => entry.id === 'm1'), false, 'hidden models are not offered')
+  })
+
+  await check('importRoutes / restoreBackup: validated, backed up, and reversible', async () => {
+    const { store, dir } = await makeRouter({
+      routes: { m1: { name: 'm1', chain: ['p1/m1'] } },
+    })
+    assert.throws(() => store.importRoutes({ routes: { bad: { chain: ['not-a-channel'] } } }),
+      /not a channel/, 'an unreadable chain entry is refused')
+
+    const imported = store.importRoutes({ routes: { m2: { name: 'm2', chain: ['p2/m1'] } } })
+    assert.equal(imported.routes, 1, 'the imported table replaced the old one')
+    assert.deepEqual(Object.keys(store.options.routes), ['m2'])
+
+    const backups = store.listBackups()
+    const before = backups.find(entry => entry.tag === 'import')
+    assert.ok(before !== undefined, 'the pre-import table was copied aside')
+
+    store.restoreBackup(before.name)
+    assert.deepEqual(Object.keys(store.options.routes), ['m1'], 'restoring brings the old table back')
+    assert.equal(fs.existsSync(path.join(dir, 'routes.json')), true)
+  })
+
   const failed = results.filter(result => !result.ok)
   console.log(`\n${results.length - failed.length}/${results.length} checks passed`)
   if (failed.length > 0) process.exitCode = 1

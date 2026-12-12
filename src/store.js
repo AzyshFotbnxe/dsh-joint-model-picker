@@ -314,6 +314,7 @@ export class RouteStore {
     this.catalogCache = { at: 0, value: undefined, pending: undefined }
     this.routesCache = { at: 0, value: undefined, pending: undefined }
     this.saveTimer = undefined
+    this.lastWriteError = undefined
     this.discovery = undefined
   }
 
@@ -442,12 +443,125 @@ export class RouteStore {
     }
   }
 
-  /** Persist the resolved table, so the next machine starts from a real table. */
-  persistRoutes(table) {    try {
-      writeJson(this.files.routes, { ...this.options, routes: table })
+  /**
+   * The copies sitting next to `routes.json`, newest first.
+   *
+   * The tag is whatever wrote the copy (`sort`, `restore`, `import`), so the
+   * panel can say *why* a snapshot exists instead of showing a bare timestamp.
+   *
+   * @returns {Array<{name: string, tag: string, size: number, at: number}>}
+   */
+  listBackups() {
+    const dir = path.dirname(this.files.routes)
+    const base = path.basename(this.files.routes)
+    try {
+      return fs.readdirSync(dir)
+        .filter(name => name.startsWith(`${base}.bak-`))
+        .map(name => {
+          let size = 0
+          let at = 0
+          try {
+            const info = fs.statSync(path.join(dir, name))
+            size = info.size
+            at = info.mtimeMs
+          } catch (error) { /* a vanished file is simply not listed */ }
+          return { name, tag: name.slice(base.length + 5).split('-')[0], size, at }
+        })
+        .filter(entry => entry.at > 0)
+        .sort((left, right) => right.at - left.at)
+        .slice(0, 20)
     } catch (error) {
+      this.logger?.warn?.('joint-model-picker: cannot list backups')
+      return []
+    }
+  }
+
+  /**
+   * Put one copy back.
+   *
+   * Restoring is itself a rewrite, so the table being replaced is copied aside
+   * first: picking the wrong row must not be the last thing that happens to the
+   * person's routing.
+   *
+   * @param {string} name - file name from {@link listBackups}.
+   */
+  restoreBackup(name) {
+    const base = path.basename(this.files.routes)
+    // The name arrives from HTTP; accept only what this store itself wrote.
+    if (typeof name !== 'string' || !/^[A-Za-z0-9._-]+$/.test(name) || !name.startsWith(`${base}.bak-`)) {
+      throw new Error(`not a routes backup: ${String(name)}`)
+    }
+    const dir = path.dirname(this.files.routes)
+    const source = path.join(dir, name)
+    if (!fs.existsSync(source)) throw new Error(`no such backup: ${name}`)
+    this.backupRoutes('restore')
+    fs.copyFileSync(source, this.files.routes)
+    this.reloadFromDisk()
+    return name
+  }
+
+  /**
+   * Replace the whole table with a `routes.json` someone handed us.
+   *
+   * Validated before anything is written, and the previous table is copied
+   * aside first — an import is the one action that can delete every route at
+   * once, so it has to be both strict and reversible.
+   *
+   * @param {unknown} payload - parsed JSON, with or without the options wrapper.
+   * @returns {{routes: number}}
+   */
+  importRoutes(payload) {
+    if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('routes.json must be a JSON object')
+    }
+    const table = payload.routes === undefined ? payload : payload.routes
+    if (table === null || typeof table !== 'object' || Array.isArray(table)) {
+      throw new Error('routes.json has no routes object')
+    }
+    const ids = Object.keys(table)
+    if (ids.length === 0) throw new Error('routes.json contains no routes')
+    for (const id of ids) {
+      const route = table[id]
+      if (route === null || typeof route !== 'object' || Array.isArray(route)) {
+        throw new Error(`route "${id}" is not an object`)
+      }
+      if (!Array.isArray(route.chain)) throw new Error(`route "${id}" has no chain array`)
+      route.chain.forEach((entry, index) => {
+        if (typeof entry !== 'string' || parseCandidate(entry) === undefined) {
+          throw new Error(`route "${id}" chain[${index}] is not a channel: ${String(entry)}`)
+        }
+      })
+      if (route.disabled !== undefined && !Array.isArray(route.disabled)) {
+        throw new Error(`route "${id}" has a disabled field that is not an array`)
+      }
+    }
+    this.backupRoutes('import')
+    writeJson(this.files.routes, { ...this.options, ...payload, routes: table })
+    this.reloadFromDisk()
+    return { routes: Object.keys(this.options.routes).length }
+  }
+
+  /** Re-read `routes.json` after something rewrote it underneath us. */
+  reloadFromDisk() {
+    const onDisk = readJson(this.files.routes) ?? {}
+    this.options = this.normalizeOptions({ ...DEFAULT_OPTIONS, ...onDisk })
+    this.invalidate()
+    return this.options
+  }
+
+  /** Persist the resolved table, so the next machine starts from a real table. */
+  persistRoutes(table) {
+    try {
+      writeJson(this.files.routes, { ...this.options, routes: table })
+      this.lastWriteError = undefined
+      return true
+    } catch (error) {
+      // Kept, not swallowed: the panel used to answer "已保存" while the disk
+      // still held the old table, and the next restart quietly undid the work.
+      this.lastWriteError = { at: Date.now(), message: String(error?.message ?? error) }
       this.logger?.warn?.('joint-model-picker: cannot write routes.json')
       this.logger?.warn?.(error)
+      return false
     }
   }
 
@@ -530,10 +644,13 @@ export class RouteStore {
       const keyOf = entry => entry.raw ?? `${entry.provider}/${entry.model}`
       const keepable = entry => !off.has(keyOf(entry)) && !gone.has(keyOf(entry))
       for (const [id, route] of Object.entries(this.options.routes)) {
-        if (route.hidden) continue
+        // `hidden` takes a route out of the picker, not out of the table: the
+        // README promises it still dispatches, and dropping it here made an
+        // explicit route answer UNKNOWN_ROUTE while the host happily listed it.
         explicit.set(id, {
           id,
           name: route.name || id,
+          ...route.hidden === true ? { hidden: true } : {},
           description: route.description,
           contextWindow: route.contextWindow,
           efforts: route.efforts,
@@ -845,6 +962,43 @@ export class RouteStore {
   }
 
   /**
+   * Bring several channels back at once (the bulk bar's "启用").
+   *
+   * One pass, one write: a per-key loop would rebuild the table once per key and
+   * hand the panel a stream of half-applied states while it polls.
+   */
+  enableChannels(keys) {
+    const wanted = new Set((keys ?? []).map(key => String(key).trim()).filter(key => key !== ''))
+    if (wanted.size === 0) return { routes: 0, channels: 0 }
+    const routes = this.options.routes
+    let touchedRoutes = 0
+    let channels = 0
+    for (const [id, route] of Object.entries(routes)) {
+      const disabled = Array.isArray(route.disabled) ? route.disabled : []
+      const next = disabled.filter(entry => !wanted.has(entry))
+      if (next.length === disabled.length) continue
+      channels += disabled.length - next.length
+      const copy = { ...route }
+      if (next.length > 0) copy.disabled = next
+      else delete copy.disabled
+      routes[id] = copy
+      touchedRoutes += 1
+    }
+    const off = (this.options.disabledChannels ?? []).filter(entry => !wanted.has(entry))
+    const gone = (this.options.hiddenChannels ?? []).filter(entry => !wanted.has(entry))
+    const global = off.length !== (this.options.disabledChannels ?? []).length
+      || gone.length !== (this.options.hiddenChannels ?? []).length
+    this.options.disabledChannels = off
+    this.options.hiddenChannels = gone
+    if (touchedRoutes > 0 || global) {
+      this.options.routes = routes
+      this.persistRoutes(routes)
+      this.invalidate()
+    }
+    return { routes: touchedRoutes, channels, global }
+  }
+
+  /**
    * Switch these channels off in every route that carries them.
    *
    * `disable` is the reversible half of cleanup: the key stays in `chain`, so the
@@ -939,23 +1093,27 @@ export class RouteStore {
       routes[id] = next
       touchedRoutes += 1
     }
-    // Deleting is the destructive half, so it has to reach the channels that
-    // are not in any chain either — otherwise a dead discovered model survives
-    // every cleanup and keeps showing up in the picker.
-    const orphan = [...wanted].filter(key => !matched.has(key))
+    // Deleting has to stick. A key removed from a chain is still in the host
+    // catalog, so `appendDiscovered` would put it straight back on the next
+    // rebuild — which is how "已删除" turned into "still dispatched" five
+    // seconds later. Every wanted key goes on the hidden list, whether it was
+    // in a chain or only reachable as a discovered model.
     const wasOff = new Set(this.options.disabledChannels ?? [])
     const gone = new Set(this.options.hiddenChannels ?? [])
     let addedGlobal = 0
-    for (const key of orphan) {
+    for (const key of wanted) {
       wasOff.delete(key)
       if (gone.has(key)) continue
       gone.add(key)
-      addedGlobal += 1
+      // Counted separately so the panel can say "9 条不在任何链上" and the
+      // toast does not double-count a channel it also reports as removed.
+      if (!matched.has(key)) addedGlobal += 1
     }
-    if (addedGlobal > 0 || orphan.length > 0) {
+    if (wanted.size > 0) {
       this.options.hiddenChannels = [...gone]
       this.options.disabledChannels = [...wasOff]
     }
+    const orphan = [...wanted].filter(key => !matched.has(key))
     if (touchedChannels > 0 || touchedRoutes > 0 || addedGlobal > 0) {
       this.options.routes = routes
       this.persistRoutes(routes)

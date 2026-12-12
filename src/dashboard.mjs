@@ -69,6 +69,39 @@ function pathnameOf(req) {
   return cut === -1 ? raw : raw.slice(0, cut)
 }
 
+/**
+ * Reject a cross-site write.
+ *
+ * `isLoopback` proves the packet came from this machine — not that the person
+ * using it asked for anything. Any page open in the same browser can POST to
+ * `127.0.0.1:<port>` without a preflight as long as it keeps the body a
+ * "simple" type, and the server would happily delete every route. Two checks
+ * close that: a JSON content type (which a browser cannot send cross-origin
+ * without a preflight this server never answers) and the Fetch metadata the
+ * browser stamps on every request. A local script sends neither, so it passes
+ * the loopback gate and still works.
+ */
+function isTrustedWrite(req) {
+  const site = req?.headers?.['sec-fetch-site']
+  if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') return false
+  const origin = req?.headers?.origin
+  if (typeof origin === 'string' && origin !== '') {
+    // `null` is what a sandboxed same-page frame and a file:// page send; the
+    // content-type rule below is the real barrier, so it does not need a host.
+    if (origin !== 'null') {
+      let host
+      try {
+        host = new URL(origin).host
+      } catch (error) {
+        return false
+      }
+      if (host !== req.headers.host) return false
+    }
+  }
+  const type = String(req?.headers?.['content-type'] ?? '').toLowerCase()
+  return type.startsWith('application/json')
+}
+
 function isLoopback(req) {
   const address = req?.socket?.remoteAddress
   if (typeof address !== 'string') return false
@@ -239,6 +272,9 @@ function stateOf({ store, adapter }) {
     sweep: status.sweep ?? { running: false, total: 0, done: 0 },
     // One flat list so the panel can draw "失效 N" without walking every route.
     health: Object.entries(status.state?.health ?? {}).map(([key, value]) => ({ key, ...value })),
+    // A failed write is a fact about the panel, so it travels with the state
+    // instead of dying in a log line nobody reads.
+    writeError: store.lastWriteError ?? null,
   }))
 }
 
@@ -598,6 +634,9 @@ async function applyRouteChannel(store, body) {
       }
       chain.push(key)
     }
+    // Adding has to undo an earlier global decision, or the table filter drops
+    // the row the person just added and the add looks like it did nothing.
+    store.enableChannel?.(key)
     const off = disabled.indexOf(key)
     if (off !== -1) disabled.splice(off, 1)
   } else if (action === 'remove') {
@@ -937,12 +976,24 @@ async function handleRequest(relPath, req, res, services) {
     return true
   }
 
-  // Every remaining endpoint writes. Loopback only.
+  // The copies `backupRoutes` left behind (sort, import, restore). Read-only and
+  // the same sensitivity as `/api/state`, so the panel can show what a restore
+  // would put back *before* offering the button.
+  if (path === '/api/backups') {
+    if (method !== 'GET') return fail(res, 405, 'METHOD_NOT_ALLOWED', 'GET only')
+    return sendJson(res, 200, { ok: true, backups: services.store.listBackups() })
+  }
+
+  // Every remaining endpoint writes. Loopback only, and same-origin only.
   if (path.startsWith('/api/')) {
     if (!isLoopback(req)) {
       return fail(res, 403, 'LOOPBACK_ONLY', 'this endpoint only accepts requests from the local machine')
     }
     if (method !== 'POST') return fail(res, 405, 'METHOD_NOT_ALLOWED', 'POST only')
+    if (!isTrustedWrite(req)) {
+      return fail(res, 403, 'CROSS_SITE_BLOCKED',
+        'writes need content-type: application/json and must come from this page')
+    }
     let body
     try {
       body = await readJsonBody(req)
@@ -1019,6 +1070,31 @@ async function handleRequest(relPath, req, res, services) {
       if (result.ok !== true) return fail(res, 400, result.code, result.message)
       return sendJson(res, 200, { ...result, state: await stateOf(services) })
     }
+    if (path === '/api/restore') {
+      // Restore a snapshot the store itself wrote; the name is validated there.
+      const name = typeof body?.name === 'string' ? body.name.trim() : ''
+      if (name === '') return fail(res, 400, 'BAD_REQUEST', 'name is required')
+      try {
+        const restored = store.restoreBackup(name)
+        services.logger?.info?.(`model-ladder: restored ${restored}`)
+        return sendJson(res, 200, { ok: true, restored, state: await stateOf(services) })
+      } catch (error) {
+        return fail(res, 400, 'RESTORE_FAILED', error?.message ?? 'cannot restore the backup')
+      }
+    }
+    if (path === '/api/import') {
+      // The body is a whole routes.json — the same file `/api/export` hands out.
+      // Accept it bare, or wrapped as `{ payload }` when a caller wants to add
+      // its own envelope fields.
+      const payload = body?.routes !== undefined ? body : body?.payload
+      try {
+        const result = store.importRoutes(payload)
+        services.logger?.info?.(`model-ladder: imported ${result.routes} route(s)`)
+        return sendJson(res, 200, { ok: true, ...result, state: await stateOf(services) })
+      } catch (error) {
+        return fail(res, 400, 'IMPORT_FAILED', error?.message ?? 'cannot import this file')
+      }
+    }
     if (path === '/api/options') {
       const result = applyOptions(store, body)
       return sendJson(res, 200, { ...result, state: await stateOf(services) })
@@ -1080,6 +1156,32 @@ async function handleRequest(relPath, req, res, services) {
         return sendJson(res, 200, { ok: true, action, keys, results, state: await stateOf(services) })
       }
       return fail(res, 400, 'BAD_REQUEST', `unknown health action "${action}"`)
+    }
+    if (path === '/api/channels/bulk') {
+      // One request for a whole selection. The panel used to need one POST per
+      // row, and its 15s poll could paint half-applied states in between.
+      const action = typeof body?.action === 'string' ? body.action.trim() : ''
+      const requested = Array.isArray(body?.keys)
+        ? body.keys
+          .filter(entry => typeof entry === 'string' && entry.trim() !== '')
+          .map(entry => entry.trim())
+        : []
+      const keys = [...new Set(requested)].filter(key => parseCandidate(key) !== undefined)
+      if (keys.length === 0) return fail(res, 400, 'BAD_REQUEST', 'keys must list at least one "provider/model"')
+      if (['disable', 'enable', 'remove'].indexOf(action) === -1) {
+        return fail(res, 400, 'BAD_REQUEST', 'action must be disable, enable or remove')
+      }
+      if (action === 'remove') {
+        // Same lesson as the per-row delete: keep a copy before a wide edit.
+        store.backupRoutes?.('bulk')
+      }
+      const result = action === 'disable'
+        ? store.disableChannels(keys)
+        : action === 'enable'
+          ? store.enableChannels(keys)
+          : store.removeChannels(keys)
+      services.logger?.info?.(`model-ladder: bulk ${action} ${keys.length} channel(s)`)
+      return sendJson(res, 200, { ok: true, action, keys, ...result, state: await stateOf(services) })
     }
     if (path === '/api/probe') {
       // The startup probe drives one real request through the table. It is a

@@ -968,6 +968,66 @@ window.__ModuleLoader__.load({
           })))
     }
 
+    /**
+     * The `routes.json` copies sitting next to the table.
+     *
+     * Sorting, importing and restoring each leave a dated copy behind, and this
+     * is the only place they are visible — so each row says *why* the copy
+     * exists instead of showing a bare file name.
+     */
+    function RestoreDialog(props) {
+      var backups = props.backups || []
+      var [busy, setBusy] = useState('')
+      var labels = { sort: '排序前', import: '导入前', restore: '恢复前', bak: '手动' }
+      var pad = function (value) { return (value < 10 ? '0' : '') + value }
+      var when = function (ms) {
+        if (!ms) return ''
+        var date = new Date(ms)
+        return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+          + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds())
+      }
+      var size = function (bytes) {
+        return bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KB' : String(bytes) + ' B'
+      }
+      var pick = function (name) {
+        setBusy(name)
+        Promise.resolve(props.onRestore(name)).then(function () {
+          setBusy('')
+        }).catch(function () {
+          setBusy('')
+        })
+      }
+
+      var foot = h('div', { className: 'mr-footrow' },
+        h('span', { className: S.hint }, '回滚本身也会先备份当前表，恢复错了还能再退回来。'),
+        h('span', { className: S.spacer }),
+        h(Button, { variant: 'ghost', onClick: props.onClose }, '关闭'))
+
+      if (props.busy === true) {
+        return h(Modal, { title: '路由表快照', onClose: props.onClose, foot: foot },
+          h('div', { className: S.hint }, '正在读取…'))
+      }
+      if (backups.length === 0) {
+        return h(Modal, { title: '路由表快照', onClose: props.onClose, foot: foot },
+          h('div', { className: S.hint },
+            '还没有快照。点「全部按探测排序」、导入或恢复时都会自动留一份。'))
+      }
+      return h(Modal, { title: '路由表快照 · ' + backups.length, onClose: props.onClose, foot: foot },
+        h('div', { className: 'mr-snaplist' }, backups.map(function (entry) {
+          return h('div', { className: 'mr-snaprow', key: entry.name },
+            h('span', { className: 'mr-snaptag' }, labels[entry.tag] || entry.tag),
+            h('span', { className: 'mr-snapat' }, when(entry.at)),
+            h('span', { className: 'mr-snapsz' }, size(entry.size)),
+            h('span', { className: S.spacer }),
+            h(Button, {
+              variant: 'ghost',
+              disabled: busy !== '',
+              title: '用这一份覆盖当前路由表',
+              onClick: function () { pick(entry.name) },
+            }, busy === entry.name ? '恢复中…' : '恢复'))
+        })))
+    }
+
     function RouteCard(props) {
       var route = props.route
       var [dragKey, setDragKey] = useState(null)
@@ -1173,6 +1233,18 @@ window.__ModuleLoader__.load({
           },
         },
           h('span', { className: S.idx, 'aria-hidden': 'true' }, String(index + 1)),
+          h('input', {
+            type: 'checkbox',
+            className: 'mr-pick',
+            checked: props.selected !== undefined && props.selected[ch.key] === true,
+            title: '选中后可在顶部批量禁用 / 启用 / 删除',
+            'aria-label': '选择通道 ' + ch.key,
+            onChange: function (ev) { props.onSelect(ch.key, ev.target.checked) },
+            // The row is draggable; a checkbox must not start a drag.
+            onMouseDown: function (ev) { ev.stopPropagation() },
+            draggable: false,
+            onDragStart: function (ev) { ev.preventDefault(); ev.stopPropagation() },
+          }),
           h('span', { className: S.chmain },
             h('span', { className: S.key }, ch.key),
             h('span', { className: S.eff }, effortLabel(ch.efforts)),
@@ -1295,6 +1367,12 @@ window.__ModuleLoader__.load({
       var [catalog, setCatalog] = useState(null)
       var [dlg, setDlg] = useState(null)
       var [probingBusy, setProbing] = useState(false)
+      var [snaps, setSnaps] = useState(null)
+      var [snapBusy, setSnapBusy] = useState(false)
+      // Bulk selection: keys, not row objects, so a poll that rebuilds the list
+      // cannot leave a stale card ticked while the channel is gone.
+      var [chosen, setChosen] = useState([])
+      var fileInput = useRef(null)
 
       /** The channel catalog is only needed once somebody opens an "add" row. */
       var loadCatalog = function () {
@@ -1316,6 +1394,17 @@ window.__ModuleLoader__.load({
         return function () { clearTimeout(timer) }
       }, [toast])
 
+      // A write that never reached the disk is the one failure a person cannot
+      // see: the panel refreshes, looks right, and the change is gone after a
+      // restart. Say it out loud, once per failed write.
+      var warnedWrite = useRef(null)
+      useEffect(function () {
+        var failure = state && state.writeError
+        if (!failure || warnedWrite.current === failure.at) return
+        warnedWrite.current = failure.at
+        say('写不进 routes.json：' + failure.message, true)
+      }, [state, say])
+
       /** Every write answers with the fresh state; adopt it instead of re-reading. */
       var write = useCallback(function (path, body, ok) {
         return api(path, body).then(function (data) {
@@ -1328,6 +1417,47 @@ window.__ModuleLoader__.load({
           throw err
         })
       }, [store, say])
+
+      /** Snapshots are only read when the dialog opens; they change only when we write. */
+      var openSnaps = function () {
+        setSnaps(null)
+        setSnapBusy(true)
+        api('/api/backups').then(function (data) {
+          setSnaps(data.backups || [])
+        }).catch(function (err) {
+          setSnaps([])
+          say('读不到快照：' + err.message, true)
+        }).then(function () { setSnapBusy(false) })
+      }
+      var onRestore = function (name) {
+        if (typeof window !== 'undefined'
+          && !window.confirm('用 ' + name + ' 覆盖当前路由表？当前这份会先自动存一份。')) {
+          return undefined
+        }
+        return write('/api/restore', { name: name }, '已恢复到 ' + name).then(function () {
+          setSnaps(null)
+        }).catch(function () {})
+      }
+      /** A whole routes.json dropped on the panel: validated server-side, then adopted. */
+      var onPickFile = function (event) {
+        var file = event.target.files && event.target.files[0]
+        event.target.value = ''
+        if (!file) return
+        file.text().then(function (text) {
+          var payload
+          try {
+            payload = JSON.parse(text)
+          } catch (error) {
+            say('这不是合法 JSON：' + error.message, true)
+            return undefined
+          }
+          return write('/api/import', payload, function (data) {
+            return '已导入 ' + (data.routes || 0) + ' 条路由'
+          }).catch(function () {})
+        }).catch(function (error) {
+          say('读文件失败：' + error.message, true)
+        })
+      }
 
       var onOptions = function (patch) {
         write('/api/options', patch, '已保存').then(function () {
@@ -1402,8 +1532,7 @@ window.__ModuleLoader__.load({
             + (r.autoDisabled > 0 ? '，已自动禁用 ' + r.autoDisabled : '')
         }).catch(function () {}).then(function () { setProbing(false) })
       }
-      var onCleanInvalid = function (mode) {
-        return write('/api/health', { action: mode }, function (data) {
+      var onCleanInvalid = function (mode) {        return write('/api/health', { action: mode }, function (data) {
           if (mode === 'reset') return '已清空 ' + (data.dropped || 0) + ' 条探测记录'
           var n = data.changed === undefined
             ? (data.channels || 0) + (data.global || 0)
@@ -1416,6 +1545,37 @@ window.__ModuleLoader__.load({
         return write('/api/route', draft, function (data) {
           return (data.created ? '已新建路由 ' : '已覆盖路由 ') + data.id + ' · ' + data.chain.length + ' 条通道'
         })
+      }
+
+      /** Bring one globally disabled channel back. */
+      var onEnableOne = function (key) {
+        return write('/api/channels/bulk', { action: 'enable', keys: [key] }, '已启用 ' + key)
+          .catch(function () {})
+      }
+
+      /** Tick / untick one channel in the bulk bar. */
+      var onSelect = function (key, on) {
+        setChosen(function (prev) {
+          var next = prev.filter(function (entry) { return entry !== key })
+          if (on === true) next.push(key)
+          return next
+        })
+      }
+
+      /** One request for the whole selection, then clear it. */
+      var bulkAction = function (action) {
+        var keys = chosen.slice()
+        if (keys.length === 0) return Promise.resolve()
+        if (action === 'remove' && typeof window !== 'undefined' && typeof window.confirm === 'function'
+            && !window.confirm('把选中的 ' + keys.length + ' 条通道从所有路由里彻底删除？前面会自动留一份快照。')) {
+          return Promise.resolve()
+        }
+        return write('/api/channels/bulk', { action: action, keys: keys }, function (data) {
+          var n = (data.channels || 0) + (data.global || 0)
+          if (action === 'remove') return '已删除 ' + keys.length + ' 条通道'
+          if (action === 'enable') return '已启用 ' + n + ' 条通道'
+          return '已禁用 ' + n + ' 条通道'
+        }).then(function () { setChosen([]) }).catch(function () {})
       }
       var onDeleteRoute = function (id) {
         if (typeof window !== 'undefined' && typeof window.confirm === 'function'
@@ -1556,7 +1716,24 @@ window.__ModuleLoader__.load({
             onClick: function () {
               if (typeof window !== 'undefined') window.open(API_BASE + '/api/export', '_blank')
             },
-          }, '导出')))
+          }, '导出'),
+          h(Button, {
+            variant: 'ghost',
+            title: '查看排序 / 导入 / 恢复留下的 routes.json 快照，并可一键回滚',
+            onClick: openSnaps,
+          }, '快照'),
+          h(Button, {
+            variant: 'ghost',
+            title: '从一份 routes.json 恢复整张路由表（当前表会先自动备份）',
+            onClick: function () { if (fileInput.current) fileInput.current.click() },
+          }, '导入'),
+          h('input', {
+            type: 'file',
+            accept: '.json,application/json',
+            ref: fileInput,
+            style: { display: 'none' },
+            onChange: onPickFile,
+          })))
 
       var controls = h('div', { className: S.controls },
         h('div', { className: S.cgroup },
@@ -1687,6 +1864,20 @@ window.__ModuleLoader__.load({
               : h('span', { className: S.metaTxt }, '还没探测过'))))
 
       var body
+      // Selection lives in the panel, not in the cards: collapsing or filtering
+      // a route must not silently drop what the person already ticked.
+      var chosenMap = {}
+      for (var bk = 0; bk < chosen.length; bk += 1) chosenMap[chosen[bk]] = true
+      var bulkBar = null
+      if (chosen.length > 0) {
+        bulkBar = h('div', { className: 'mr-bulk', role: 'toolbar', 'aria-label': '批量操作' },
+          h('span', { className: 'mr-bulk-n' }, '已选 ' + chosen.length + ' 条通道'),
+          h(Button, { mini: true, onClick: function () { bulkAction('disable') } }, '禁用'),
+          h(Button, { mini: true, onClick: function () { bulkAction('enable') } }, '启用'),
+          h(Button, { mini: true, danger: true, onClick: function () { bulkAction('remove') } }, '删除'),
+          h(Button, { mini: true, variant: 'ghost', onClick: function () { setChosen([]) } }, '清空选择'))
+      }
+
       if (shown.length === 0) {
         var none = routes.length === 0
         body = h('div', { className: S.empty },
@@ -1715,9 +1906,30 @@ window.__ModuleLoader__.load({
             onSortChain: onSortChain,
             catalog: catalog,
             onNeedCatalog: loadCatalog,
+            selected: chosenMap,
+            onSelect: onSelect,
           })
         }))
       }
+
+      // Channels switched off globally do not sit in any chain, so no card can
+      // show them. Without this list an auto-disabled channel is invisible and
+      // one-way — the README promises it can come back.
+      var offList = state !== null && state.options !== undefined && Array.isArray(state.options.disabledChannels)
+        ? state.options.disabledChannels
+        : []
+      var globalOff = offList.length === 0 ? null : h('div', { className: 'mr-globaloff' },
+        h('div', { className: 'mr-gt' }, '全局已禁用 · ' + offList.length + ' 条'),
+        h('div', { className: 'mr-gd' }, '探针判死或手动关掉的通道。它们不在任何链里，启用即可恢复。'),
+        h('div', { className: 'mr-gchips' }, offList.map(function (key) {
+          return h('span', { className: 'mr-gchip', key: key },
+            h('span', { className: 'mr-gkey' }, key),
+            h(Button, {
+              mini: true,
+              variant: 'ghost',
+              onClick: function () { return onEnableOne(key) },
+            }, '启用'))
+        })))
 
       var dialogNode = null
       if (dlg !== null) {
@@ -1753,6 +1965,16 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // About the file, not about one route — so it sits outside the route map.
+      if (snaps !== null || snapBusy === true) {
+        dialogNode = h(RestoreDialog, {
+          backups: snaps || [],
+          busy: snapBusy,
+          onClose: function () { setSnaps(null) },
+          onRestore: onRestore,
+        })
+      }
+
       return h('div', { className: S.panel },
         h('div', { className: S.page },
           hero,
@@ -1765,7 +1987,9 @@ window.__ModuleLoader__.load({
             })
             : null,
           controls,
-          body),
+          bulkBar,
+          body,
+          globalOff),
         dialogNode,
         toast === null ? null : portal(h('div', {
           className: S.toast + (toast.bad ? ' mr-toast-bad' : ''),
@@ -2110,6 +2334,27 @@ window.__ModuleLoader__.load({
       '.mr-modalfoot{flex:none;padding:10px 16px 14px;border-top:1px solid var(--mr-line);background:var(--mr-bg2)}',
       '.mr-footrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
       '.mr-hint{font-size:11.5px;line-height:1.6;color:var(--mr-fg3)}',
+
+      /* 快照列表：一行一份 routes.json 副本，标签说明它是谁留下的。 */
+      '.mr-snaplist{display:flex;flex-direction:column;gap:6px}',
+      '.mr-snaprow{display:flex;align-items:center;gap:10px;padding:7px 10px;border:1px solid var(--mr-line);',
+      'border-radius:9px;background:var(--mr-bg2);font-size:12px}',
+      '.mr-snaptag{flex:none;min-width:40px;padding:1px 7px;border-radius:999px;border:1px solid var(--mr-line);',
+      'color:var(--mr-fg2);font-size:11px;line-height:1.6;text-align:center}',
+      '.mr-snapat{flex:none;color:var(--mr-fg1);font-variant-numeric:tabular-nums}',
+      '.mr-snapsz{flex:none;color:var(--mr-fg3);font-variant-numeric:tabular-nums}',
+      '.mr-pick{margin:0;flex:0 0 auto;accent-color:var(--mr-accent);cursor:pointer}',
+      '.mr-bulk{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;',
+      '  border:1px solid var(--mr-line2);background:var(--mr-accent-soft);border-radius:10px}',
+      '.mr-bulk-n{font-size:12px;font-weight:600;color:var(--mr-fg)}',
+      '.mr-globaloff{display:flex;flex-direction:column;gap:6px;padding:10px 12px;',
+      '  border:1px solid var(--mr-line);border-radius:10px;background:var(--mr-surface)}',
+      '.mr-gt{font-size:12px;font-weight:600;color:var(--mr-fg2)}',
+      '.mr-gd{font-size:11px;color:var(--mr-fg3)}',
+      '.mr-gchips{display:flex;flex-wrap:wrap;gap:6px}',
+      '.mr-gchip{display:inline-flex;align-items:center;gap:6px;padding:2px 4px 2px 8px;',
+      '  border:1px solid var(--mr-line);border-radius:999px;background:var(--mr-bg1)}',
+      '.mr-gkey{font-size:11px;color:var(--mr-fg2);font-family:var(--mr-mono)}',
       '.mr-warnbox{padding:10px 12px;border:1px solid var(--mr-warn-line,var(--mr-line));border-radius:10px;',
       'background:var(--mr-warn-soft,rgba(214,158,46,.1));color:var(--mr-fg2);font-size:12px;line-height:1.6}',
 
@@ -2266,6 +2511,7 @@ window.__ModuleLoader__.load({
         PublishDialog: PublishDialog,
         PolicyDialog: PolicyDialog,
         MergeDialog: MergeDialog,
+        RestoreDialog: RestoreDialog,
         apiBase: API_BASE,
         panelId: PANEL_ID,
       },

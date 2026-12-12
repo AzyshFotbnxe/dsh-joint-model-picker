@@ -295,7 +295,10 @@ export class RouterAdapter {
         }
       } catch (error) {
         const failure = failureOf(error)
-        if (visible || ABORT_CODES.has(failure.code)) {
+        // Stop is not a channel fault: the person pressed it. Marking it failed
+        // used to push the channel they were using into a 30-minute backoff.
+        if (ABORT_CODES.has(failure.code)) throw error
+        if (visible) {
           this.store.markFailed(canonical, candidate.key, failure.code, sessionId)
           throw error
         }
@@ -614,27 +617,41 @@ export class RouterAdapter {
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     let failure
     let text = ''
-    try {
-      for await (const chunk of this.ctx.llm.stream({
-        provider,
-        model,
-        maxTokens: options.maxTokens ?? 32,
-        messages: [{
-          role: 'user',
-          content: [{ type: 'text', text: options.prompt ?? 'Reply with the single word: ping' }],
-        }],
-        signal: controller.signal,
-      })) {
-        if (chunk?.type === 'text-delta') text += chunk.text ?? ''
-        else if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') failure = chunk.reason.failure ?? { code: 'UPSTREAM_ERROR' }
-        else if (chunk?.type === 'finish' && chunk.reason?.kind === 'aborted') failure = { code: 'ABORTED', message: 'probe aborted' }
+    let hardTimedOut = false
+    // The abort above only helps when the provider honours the signal. A channel
+    // that simply never answers would keep the `for await` open forever, and one
+    // such channel leaves `sweep.running` true for the rest of the session — no
+    // further sweep can start, and every later button press reports "skipped".
+    const consume = (async () => {
+      try {
+        for await (const chunk of this.ctx.llm.stream({
+          provider,
+          model,
+          maxTokens: options.maxTokens ?? 32,
+          messages: [{
+            role: 'user',
+            content: [{ type: 'text', text: options.prompt ?? 'Reply with the single word: ping' }],
+          }],
+          signal: controller.signal,
+        })) {
+          if (chunk?.type === 'text-delta') text += chunk.text ?? ''
+          else if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') failure = chunk.reason.failure ?? { code: 'UPSTREAM_ERROR' }
+          else if (chunk?.type === 'finish' && chunk.reason?.kind === 'aborted') failure = { code: 'ABORTED', message: 'probe aborted' }
+        }
+      } catch (error) {
+        failure = failureOf(error)
+        if (controller.signal.aborted) failure = { code: 'TIMEOUT', message: `no answer in ${timeoutMs}ms` }
       }
-    } catch (error) {
-      failure = failureOf(error)
-      if (controller.signal.aborted) failure = { code: 'TIMEOUT', message: `no answer in ${timeoutMs}ms` }
-    } finally {
-      clearTimeout(timer)
+    })()
+    const guard = new Promise(resolve => {
+      const timer2 = setTimeout(() => { hardTimedOut = true; resolve('guard') }, timeoutMs + 5000)
+      timer2.unref?.()
+    })
+    await Promise.race([consume, guard])
+    if (hardTimedOut && failure === undefined) {
+      failure = { code: 'TIMEOUT', message: `no answer in ${timeoutMs + 5000}ms` }
     }
+    clearTimeout(timer)
     const ms = Date.now() - started
     // A failure the host caused — the plugin was reloaded or the process is
     // shutting down and the service context is gone — says nothing about the
@@ -667,7 +684,16 @@ export class RouterAdapter {
    * @returns {Promise<object>} `{ total, probed, ok, failed, dead, skipped, results }`.
    */
   async probeAllChannels(options = {}) {
-    if (this.sweep.running) return { ...this.sweep, skipped: true, results: [] }
+    if (this.sweep.running) {
+      // A sweep that has been "running" for longer than any probe could take is
+      // a stuck one, not a busy one. Let the next press start over instead of
+      // refusing forever.
+      const age = Date.now() - (this.sweep.startedAt ?? 0)
+      const limit = Math.max(120000, this.store.options.autoProbe.timeoutMs * 4)
+      if (age < limit) return { ...this.sweep, skipped: true, results: [] }
+      this.logger?.warn?.(`joint-model-picker: sweep stuck for ${Math.round(age / 1000)}s, starting a new one`)
+      this.sweep = { ...this.sweep, running: false }
+    }
     const config = this.store.options.autoProbe
     const scheduled = options.scheduled === true
     const staleMs = Number.isFinite(options.staleMs) ? options.staleMs : (scheduled ? config.intervalMs : 0)
@@ -690,6 +716,26 @@ export class RouterAdapter {
         if (window > 0 && record !== undefined && now - record.at < window) continue
         targets.push({ key, provider, model: typeof entry === 'string' ? key.slice(key.indexOf('/') + 1) : entry.model })
       }
+    }
+    // A channel switched off by an earlier sweep is no longer in the table, so
+    // the loop above cannot see it. It still has to be re-tested occasionally:
+    // "auto disable" must not be a one-way door, and its health record is the
+    // only evidence of why it was switched off.
+    const seen = new Set(targets.map(item => item.key))
+    for (const key of this.store.options.disabledChannels ?? []) {
+      if (typeof key !== 'string' || key === '') continue
+      const slash = key.indexOf('/')
+      if (slash <= 0 || seen.has(key)) continue
+      const provider = key.slice(0, slash)
+      const model = key.slice(slash + 1)
+      if (provider === this.store.options.provider) continue
+      if (this.store.options.denyProviders.includes(provider)) continue
+      referenced.add(key)
+      const window = Math.max(staleMs, 60000) * 4
+      const record = this.store.state.health[key]
+      if (window > 0 && record !== undefined && now - record.at < window) continue
+      seen.add(key)
+      targets.push({ key, provider, model })
     }
     // A channel that left every chain keeps no history.
     this.store.pruneHealth(referenced)

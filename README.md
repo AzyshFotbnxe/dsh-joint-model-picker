@@ -40,7 +40,7 @@ ctx.llm.stream({ provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasonin
 git clone https://github.com/AzyshFotbnxe/dsh-joint-model-picker.git
 cd dsh-joint-model-picker
 
-# 1) 离线自测（不需要 DSH 在跑，30 项）
+# 1) 离线自测（不需要 DSH 在跑，46 项）
 node scripts/selftest.mjs
 
 # 2) 装进当前 profile（用绝对路径）
@@ -195,6 +195,44 @@ routes:
 
 ---
 
+## 批量操作
+
+每条通道前面的勾选框把选择态放在**面板**里（不是卡片里），所以折叠一条路由、切换筛选都不会悄悄丢掉已经勾好的东西。勾了之后面板顶部出现一条操作栏：
+
+| 按钮 | 作用 |
+| --- | --- |
+| 禁用 | 在所有路由里关掉这些通道（链还在，随时能开回来）。 |
+| 启用 | 反过来开回来，同时清掉两张全局名单上的同名条目。 |
+| 删除 | 从所有链里彻底删掉并写进 `hiddenChannels`；**发请求前先自动存一份快照**。 |
+
+三条都走同一个端点 `POST /api/channels/bulk { action, keys }`：一次请求、一次 `persistRoutes`、一次 `invalidate`。以前只能一行一行点，而 15 秒一次的轮询会在中间态上刷来刷去。
+
+## 全局已禁用列表
+
+自动禁用会把「不在任何链里」的通道写进 `disabledChannels`，这类通道没有任何一条路由卡片能显示它——看不见、也开不回来。所以面板底部固定有一张 `全局已禁用 · N 条` 的名单，每个键旁边一个「启用」。这就是「关掉的东西有机会自己活回来」这条承诺在界面上兑现的地方。
+
+## 导入、导出与快照
+
+| 入口 | 作用 |
+| --- | --- |
+| 导出 | 下载整份 `routes.json`（不含 `state.json`，也不含任何凭据）。 |
+| 导入 | 选一个 JSON 文件整份替换路由表；导入前自动存一份 `import` 快照。 |
+| 快照 | 列出最近 20 份备份（`routes.json.bak-<时间>-<标签>`），每份可一键恢复；恢复前再存一份 `restore` 快照。 |
+
+导入会逐条校验：`routes` 必须是对象、每条必须有数组 `chain`、每个 entry 必须是 `provider/model` 形态。不合法就整份拒掉并说明是哪一条哪一位，不会写出半张表。
+
+## 写盘失败会说出来
+
+`persistRoutes()` 以前把写失败吞成一行日志，面板照样弹「已保存」，重启后全部回滚。现在失败记在 `store.lastWriteError` 上，随 `/api/state` 回到面板，弹一次红色提示：`写不进 routes.json：<原因>`。看着成功、实际没落盘，是这类工具最难查的故障。
+
+## 写端点只认本页
+
+`/api/*` 的写请求除了要求来自 loopback，还要满足：`sec-fetch-site` 是 `same-origin`/`none`、`origin`（若有）的 host 与请求的 host 一致、`content-type` 以 `application/json` 开头。否则 `403 CROSS_SITE_BLOCKED`。
+
+理由是：loopback 只证明包来自这台机器，不证明操作者点了它。任意网页都能 `fetch('http://127.0.0.1:<port>/joint-model-picker/api/health', { method:'POST', body:'…' })` 发一个 text/plain 简单请求、无预检、`remoteAddress` 恒为 127.0.0.1——而那一个请求就够清空整张路由表。浏览器发不出跨域 JSON 预检，所以「必须是 JSON」本身就是一道门。
+
+---
+
 ## 运维
 
 ```bash
@@ -241,7 +279,7 @@ cp ~/.dsh/joint-model-picker/routes.json /somewhere/routes.json.bak
 scp -r old:/somewhere/dsh-joint-model-picker ./
 mkdir -p ~/.dsh/joint-model-picker
 scp old:/somewhere/routes.json.bak ~/.dsh/joint-model-picker/routes.json   # 可选
-node dsh-joint-model-picker/scripts/selftest.mjs                            # 30 项
+node dsh-joint-model-picker/scripts/selftest.mjs                            # 46 项
 # plugin_manager action=install_bundle target="$PWD/dsh-joint-model-picker"
 # 重启 DSH
 ```
@@ -254,11 +292,11 @@ node dsh-joint-model-picker/scripts/selftest.mjs                            # 30
 
 ## 自测覆盖了什么
 
-`scripts/selftest.mjs` 用一个按真实分发契约搭出来的迷你宿主跑 30 项：目录去重、档位并集、正常透传、越档降级 / 跳过、失败前换通道、冷却生效、全灭报错码、**可见后失败不拼接**、abort 终止、未知模型、`prepareCall` 返回 `{model, stream}`、显式 `efforts` 映射、`state.json` 往返、通道级增删禁用、`publish` 收窄并集、`channelPolicy` 的 `pin` / `alias` 落点、合并去重。
+`scripts/selftest.mjs` 用一个按真实分发契约搭出来的迷你宿主跑 46 项：目录去重、档位并集、正常透传、越档降级 / 跳过、失败前换通道、冷却生效、全灭报错码、**可见后失败不拼接**、abort 终止、未知模型、`prepareCall` 返回 `{model, stream}`、显式 `efforts` 映射、`state.json` 往返、通道级增删禁用、`publish` 收窄并集、`channelPolicy` 的 `pin` / `alias` 落点、合并去重、删除后不被 appendDiscovered 复活、hidden 只退出 picker 仍可派发、导入/快照往返。
 
 它断言的是「和 DSH 的契约」，不是「我的实现内部」——所以宿主升级后用 `node scripts/selftest.mjs` 就能知道要不要改。
 
-`scripts/probe-client.mjs` 用 stub React 把面板组件渲染一遍（19 项），覆盖三个编辑器的结构：档位并集与支持计数、`PublishDialog` 的勾选态、`PolicyDialog` 的别名行、`MergeDialog` 只列文件路由，CSS 契约（每个 `var(--mr-*)` 都有声明、令牌块同时挂在 `.mr-panel` 与 `.mr-scrim` 上），弹窗的 portal 挂载点，以及折叠/探测全部/一键清理这三个新控件的接线。
+`scripts/probe-client.mjs` 用 stub React 把面板组件渲染一遍（21 项），覆盖三个编辑器的结构：档位并集与支持计数、`PublishDialog` 的勾选态、`PolicyDialog` 的别名行、`MergeDialog` 只列文件路由，CSS 契约（每个 `var(--mr-*)` 都有声明、令牌块同时挂在 `.mr-panel` 与 `.mr-scrim` 上），弹窗的 portal 挂载点，折叠/探测全部/一键清理的接线，以及批量选择、全局已禁用列表、导入/恢复、写盘失败提示；CSS 契约新增「27 个令牌无一悬空」与 `.mr-scrim` 令牌块断言。
 
 `scripts/verify-sticky.mjs` 拿**真实**的 `~/.dsh/joint-model-picker/routes.json` 跑 8 项，验证 `stickyScope: "session"` 端到端成立：两个会话各自记住自己的通道、没记忆的会话仍从链首开始、TTL 过期回落 `lastGood`、冷却中的通道即使被会话记住也跳过、切回 `global` 时忽略会话记忆。它只读真实路由表、状态写到临时目录，不会碰你的 `state.json`。
 
