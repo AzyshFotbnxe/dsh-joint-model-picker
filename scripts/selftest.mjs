@@ -655,6 +655,228 @@ async function main() {
     assert.equal(seen, 64, 'a caller-supplied budget wins')
   })
 
+  // ── health: permanent-failure classification, probe bookkeeping, bulk repair ─
+  await check('isPermanentProbeFailure: only a "this model is gone" verdict counts', async () => {
+    const { isPermanentProbeFailure } = await import('../src/adapter.js')
+    assert.equal(isPermanentProbeFailure(undefined), false, 'a healthy channel is not a failure')
+    assert.equal(isPermanentProbeFailure({ code: 'RATE_LIMIT' }), false, '429 is temporary')
+    assert.equal(isPermanentProbeFailure({ code: 'TIMEOUT' }), false, 'a timeout is temporary')
+    assert.equal(isPermanentProbeFailure({ code: 'UPSTREAM_UNAVAILABLE' }), false)
+    assert.equal(isPermanentProbeFailure({ code: 'MODEL_NOT_FOUND' }), true)
+    assert.equal(isPermanentProbeFailure({ code: 'SOMETHING', status: 404 }), true)
+    assert.equal(isPermanentProbeFailure({ code: 'SOMETHING', status: 429 }), false)
+    assert.equal(
+      isPermanentProbeFailure({ code: 'UPSTREAM_ERROR', message: 'model deepseek-v4 has been deprecated' }),
+      true,
+      'the message is the fallback when the code says nothing',
+    )
+  })
+
+  channels.set('gone', scripted({
+    models: [{ id: 'retired-model', name: 'Retired', efforts: ['high'] }],
+    behaviour: async function* () {
+      throw Object.assign(new Error('model retired-model not found'), { code: 'MODEL_NOT_FOUND' })
+    },
+  }))
+  channels.set('flaky', scripted({
+    models: [{ id: 'retired-model', name: 'Retired', efforts: ['high'] }],
+    behaviour: async function* () {
+      throw Object.assign(new Error('429 too many requests'), { code: 'RATE_LIMIT' })
+    },
+  }))
+
+  await check('probeChannel: records health, and a 404 reads as permanent', async () => {
+    const router2 = await makeRouter({
+      options: { discover: false },
+      routes: { 'retired-model': { chain: ['alpha/deepseek-v4.1-flash@nope'] } },
+    })
+    const gone = await router2.adapter.probeChannel('gone', 'retired-model')
+    assert.equal(gone.ok, false)
+    assert.equal(gone.permanent, true, 'a missing model must be flagged permanent')
+    assert.equal(router2.store.state.health['gone/retired-model'].permanent, true)
+
+    const flaky = await router2.adapter.probeChannel('flaky', 'retired-model')
+    assert.equal(flaky.ok, false)
+    assert.equal(flaky.permanent, false, 'a rate limit must not be flagged permanent')
+
+    const good = await router2.adapter.probeChannel('alpha', 'deepseek-v4.1-flash')
+    assert.equal(good.ok, true)
+    assert.equal(router2.store.state.health['alpha/deepseek-v4.1-flash'].fails, 0)
+  })
+
+  await check('recordHealth: success clears the fault, failure counts up', async () => {
+    const router2 = await makeRouter({
+      options: { discover: false },
+      routes: { 'deepseek-v4.1-flash': { chain: ['alpha/deepseek-v4.1-flash'] } },
+    })
+    router2.store.markFailed('deepseek-v4.1-flash', 'alpha/deepseek-v4.1-flash', 'UPSTREAM_UNAVAILABLE')
+    assert.ok(router2.store.state.faults['alpha/deepseek-v4.1-flash'] !== undefined)
+    router2.store.recordHealth('alpha/deepseek-v4.1-flash', { ok: false, code: 'MODEL_NOT_FOUND', permanent: true })
+    const first = router2.store.recordHealth('alpha/deepseek-v4.1-flash', { ok: false, code: 'MODEL_NOT_FOUND', permanent: true })
+    assert.equal(first.fails, 2, 'repeated failures accumulate')
+    const recovered = router2.store.recordHealth('alpha/deepseek-v4.1-flash', { ok: true, ms: 12 })
+    assert.equal(recovered.fails, 0)
+    assert.equal(recovered.permanent, false)
+    assert.equal(router2.store.state.faults['alpha/deepseek-v4.1-flash'], undefined, 'a good probe lifts the cooldown')
+  })
+
+  await check('probeAllChannels: scheduled run disables what it proved dead', async () => {
+    const router2 = await makeRouter({
+      options: { discover: false, autoProbe: { enabled: true, autoDisable: true } },
+      routes: { 'retired-model': { chain: ['gone/retired-model', 'flaky/retired-model'] } },
+    })
+    const report = await router2.adapter.probeAllChannels({ scheduled: true, staleMs: 0 })
+    assert.equal(report.probed, 2, 'both channels were probed')
+    assert.equal(report.dead, 1, 'only the permanently gone one counts as dead')
+    assert.deepEqual(router2.store.options.routes['retired-model'].disabled, ['gone/retired-model'])
+    const status = await router2.adapter.status()
+    assert.equal(status.sweep.running, false)
+    assert.ok(status.sweep.lastAt > 0, 'the sweep stamps itself')
+  })
+
+  await check('probeAllChannels: autoDisable=false leaves the chain alone', async () => {
+    const router2 = await makeRouter({
+      options: { discover: false, autoProbe: { enabled: true, autoDisable: false } },
+      routes: { 'retired-model': { chain: ['gone/retired-model'] } },
+    })
+    const report = await router2.adapter.probeAllChannels({ scheduled: true, staleMs: 0 })
+    assert.equal(report.dead, 1)
+    assert.equal(report.autoDisabled, 0)
+    assert.equal(router2.store.options.routes['retired-model'].disabled, undefined)
+  })
+
+  await check('disableChannels / removeChannels: one is reversible, one is not', async () => {
+    const router2 = await makeRouter({
+      options: { discover: false },
+      routes: {
+        'retired-model': { chain: ['gone/retired-model', 'flaky/retired-model'] },
+        'single-model': { chain: ['gone/retired-model'] },
+      },
+    })
+    const disabled = router2.store.disableChannels(['gone/retired-model'])
+    assert.equal(disabled.channels, 2, 'both routes that use the channel are marked')
+    assert.deepEqual(router2.store.options.routes['retired-model'].disabled, ['gone/retired-model'])
+
+    const removed = router2.store.removeChannels(['gone/retired-model'])
+    assert.equal(removed.channels, 2)
+    assert.deepEqual(router2.store.options.routes['retired-model'].chain, ['flaky/retired-model'])
+    assert.equal(router2.store.options.routes['single-model'], undefined, 'a route with no channels left is dropped')
+    assert.ok(
+      removed.dropped.some(entry => String(entry).startsWith('single-model:')),
+      `dropped routes are reported: ${removed.dropped.join(',')}`,
+    )
+  })
+
+  await check('collapsedRoutes: normalised, persisted, and not per-route', async () => {
+    const router2 = await makeRouter({
+      options: { discover: false, collapsedRoutes: ['a', 'a', '  b  ', '', 7] },
+      routes: { 'deepseek-v4.1-flash': { chain: ['alpha/deepseek-v4.1-flash'] } },
+    })
+    assert.deepEqual(router2.store.options.collapsedRoutes, ['a', 'b'], 'trimmed and deduplicated, non-strings dropped')
+    router2.store.options.collapsedRoutes = ['deepseek-v4.1-flash']
+    router2.store.persistRoutes(router2.store.options.routes)
+    const raw = JSON.parse(fs.readFileSync(path.join(router2.dir, 'routes.json'), 'utf8'))
+    assert.deepEqual(raw.collapsedRoutes, ['deepseek-v4.1-flash'], 'the fold survives a restart')
+    assert.equal(raw.routes['deepseek-v4.1-flash'].collapsed, undefined, 'the fold is not written per route')
+  })
+
+  await check('autoProbe: an out-of-range interval is clamped, not rejected', async () => {
+    const router2 = await makeRouter({ options: { discover: false }, routes: {} })
+    const normalized = router2.store.normalizeOptions({ autoProbe: { intervalMs: 5, concurrency: 99, timeoutMs: 1 } })
+    assert.equal(normalized.autoProbe.concurrency, 8, 'concurrency is capped')
+    assert.equal(normalized.autoProbe.timeoutMs, 5000, 'timeout has a floor')
+    assert.ok(normalized.autoProbe.intervalMs >= 60000, 'a 5ms interval is not honoured')
+  })
+
+  await check('health: a host-side failure is skipped, not recorded', async () => {
+    const router2 = await makeRouter({
+      routes: {
+        'deepseek-v4.1-flash': { chain: ['alpha/deepseek-v4.1-flash', 'beta/deepseek-v4.1-flash'] },
+      },
+    })
+    // What Cordis throws once the plugin fiber is gone, mid-sweep.
+    const dead = new Error('cannot get required service "llm" in inactive context')
+    router2.ctx.llm = {
+      ...router2.llm,
+      stream: () => { throw dead },
+    }
+    router2.adapter.ctx.llm = router2.ctx.llm
+    const result = await router2.adapter.probeChannel('alpha', 'deepseek-v4.1-flash')
+    assert.equal(result.skipped, true, 'the probe reports skipped')
+    assert.equal(result.health, null, 'nothing is written')
+    assert.deepEqual(router2.store.snapshot().health, {}, 'the health board stays empty')
+  })
+
+  await check('health: a dead context stops the sweep and records nothing', async () => {
+    const router2 = await makeRouter({
+      routes: {
+        'deepseek-v4.1-flash': { chain: ['alpha/deepseek-v4.1-flash', 'beta/deepseek-v4.1-flash', 'gamma/deepseek-v4.1-flash'] },
+      },
+    })
+    router2.adapter.ctx.llm = {
+      ...router2.llm,
+      stream: () => { throw new Error('cannot get required service "llm" in inactive context') },
+    }
+    const report = await router2.adapter.probeAllChannels({ scheduled: true, staleMs: 0 })
+    assert.equal(report.aborted, true, 'the sweep says why it stopped')
+    assert.equal(report.probed, 0, 'no channel was judged')
+    assert.deepEqual(router2.store.snapshot().health, {}, 'no verdicts were written')
+  })
+
+  await check('health: clearHealth empties the board and persists it', async () => {
+    const router2 = await makeRouter({
+      routes: {
+        'deepseek-v4.1-flash': { chain: ['alpha/deepseek-v4.1-flash'] },
+      },
+    })
+    router2.store.recordHealth('alpha/deepseek-v4.1-flash', { ok: false, code: 'AUTH', permanent: true })
+    assert.equal(Object.keys(router2.store.snapshot().health).length, 1, 'one verdict recorded')
+    const dropped = router2.store.clearHealth()
+    assert.equal(dropped, 1, 'one verdict dropped')
+    assert.deepEqual(router2.store.snapshot().health, {}, 'the board is empty')
+    // `persist()` is debounced by 250 ms so a sweep does not write per channel.
+    await new Promise(resolve => setTimeout(resolve, 400))
+    const onDisk = JSON.parse(fs.readFileSync(path.join(router2.dir, 'state.json'), 'utf8'))
+    assert.deepEqual(onDisk.health ?? {}, {}, 'the empty board reached state.json')
+  })
+
+  // A channel that lives only as a discovered model has no route to hold its
+  // `disabled` flag. 一键清理失效 must still reach it, or the button silently
+  // does nothing for exactly the population a probe reports dead most often.
+  channels.set('orphan', scripted({
+    models: [{ id: 'orphan-model', name: 'Orphan', efforts: ['high'] }],
+    behaviour: async function* () {
+      throw Object.assign(new Error('model orphan-model has been removed'), { code: 'MODEL_NOT_FOUND' })
+    },
+  }))
+
+  await check('cleanup: a discovered-only channel is switched off globally', async () => {
+    const router2 = await makeRouter({ options: { includeUndiscovered: true }, routes: {} })
+    const before = await router2.store.table()
+    assert.ok(before.has('orphan-model'), 'the model is reachable before cleanup')
+
+    const result = router2.store.disableChannels(['orphan/orphan-model'])
+    assert.equal(result.routes, 0, 'no route carries it, so no chain changes')
+    assert.equal(result.global, 1, 'the global switch is what takes effect')
+    assert.deepEqual(router2.store.options.disabledChannels, ['orphan/orphan-model'])
+
+    const after = await router2.store.table()
+    assert.equal(after.has('orphan-model'), false, 'a disabled key never reaches the table')
+
+    const back = router2.store.enableChannel('orphan/orphan-model')
+    assert.equal(back.global, true, 'enabling lifts the global switch')
+    assert.deepEqual(router2.store.options.disabledChannels, [])
+    assert.ok((await router2.store.table()).has('orphan-model'), 'and the model comes back')
+  })
+
+  await check('cleanup: deleting a discovered-only channel hides it for good', async () => {
+    const router2 = await makeRouter({ options: { includeUndiscovered: true }, routes: {} })
+    const result = router2.store.removeChannels(['orphan/orphan-model'])
+    assert.equal(result.global, 1, 'nothing was in a chain, so the hidden list carries it')
+    assert.deepEqual(router2.store.options.hiddenChannels, ['orphan/orphan-model'])
+    assert.equal((await router2.store.table()).has('orphan-model'), false)
+  })
+
   const failed = results.filter(result => !result.ok)
   console.log(`\n${results.length - failed.length}/${results.length} checks passed`)
   if (failed.length > 0) process.exitCode = 1

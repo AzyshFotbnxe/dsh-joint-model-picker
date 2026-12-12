@@ -38,6 +38,18 @@ window.__ModuleLoader__.load({
   id: 'dsh-joint-model-picker',
   factory: function (require) {
     var React = require('react')
+    /*
+     * 弹窗必须挂到 body 上，不能留在面板自己的 DOM 里。
+     *
+     * 面板住在 `settings.section`（设置弹窗内）或侧栏 `main` 里，这两处祖先都带
+     * `transform` / `overflow`。`position: fixed` 一旦遇到带 transform 的祖先就
+     * 改成相对它定位，并被它的 overflow 裁掉：于是遮罩只盖住设置卡、卡片被裁成一条，
+     * 整块变成半透明的糊。portals 到 body 才是真正的视口级浮层。
+     *
+     * 探测不到 react-dom（离线探针）时退化成原地渲染，功能不受影响。
+     */
+    var ReactDOM = null
+    try { ReactDOM = require('react-dom') } catch (err) { ReactDOM = null }
     var h = React.createElement
     var useState = React.useState
     var useEffect = React.useEffect
@@ -309,6 +321,7 @@ window.__ModuleLoader__.load({
       sub: 'mr-sub',
       stats: 'mr-stats',
       stat: 'mr-stat',
+      chev: 'mr-chev',
       heroActions: 'mr-hero-actions',
       spacer: 'mr-spacer',
       controls: 'mr-controls',
@@ -678,9 +691,69 @@ window.__ModuleLoader__.load({
       return counts
     }
 
+    /**
+     * 把节点搬到 body 上，拿回真正的视口级定位。
+     *
+     * 探针环境没有 document / react-dom，就地返回，调用方逻辑不变。
+     */
+    function portal(node) {
+      if (
+        ReactDOM !== null
+        && typeof ReactDOM.createPortal === 'function'
+        && typeof document !== 'undefined'
+        && document !== null
+        && document.body
+      ) {
+        return ReactDOM.createPortal(node, document.body)
+      }
+      return node
+    }
+
     function Modal(props) {
-      return h('div', {
+      var scrimRef = useRef(null)
+
+      useEffect(function () {
+        if (typeof document === 'undefined' || document === null) return undefined
+        var node = scrimRef.current
+
+        /*
+         * 宿主设置弹窗/侧栏靠 document 上的 pointerdown 判「点到外面了」。我们的浮层
+         * 现在挂在 body 下，对它来说就是外面 —— 不拦住的话，点档位筹码的同一拍里
+         * 宿主会把自己的弹窗关掉，看起来就是「一按就没了，面板跟着变透明」。
+         * 只拦 pointerdown / mousedown（宿主判外点的依据），click / change 照常派发，
+         * 所以按钮和输入框不受影响。
+         */
+        var swallow = function (ev) {
+          if (node !== null && node.contains(ev.target)) ev.stopPropagation()
+        }
+        var onKey = function (ev) {
+          if (ev.key === 'Escape' || ev.key === 'Esc') {
+            ev.stopPropagation()
+            props.onClose()
+          }
+        }
+        document.addEventListener('pointerdown', swallow, true)
+        document.addEventListener('mousedown', swallow, true)
+        document.addEventListener('keydown', onKey, true)
+
+        // 浮层打开时锁住页面滚动，关掉后原样还回去。
+        var root = document.body
+        var prevOverflow = root ? root.style.overflow : ''
+        if (root) root.style.overflow = 'hidden'
+
+        return function () {
+          document.removeEventListener('pointerdown', swallow, true)
+          document.removeEventListener('mousedown', swallow, true)
+          document.removeEventListener('keydown', onKey, true)
+          if (root) root.style.overflow = prevOverflow
+        }
+        // props.onClose 每次渲染都是新函数，但重挂监听只会换来多余的 add/remove，
+        // 语义不变；依赖留空避免每帧重挂。
+      }, [])
+
+      return portal(h('div', {
         className: S.scrim,
+        ref: scrimRef,
         onClick: function (ev) { if (ev.target === ev.currentTarget) props.onClose() },
       },
         h('div', { className: S.modal, role: 'dialog', 'aria-modal': 'true', 'aria-label': props.title },
@@ -690,7 +763,7 @@ window.__ModuleLoader__.load({
               className: S.x, title: '关闭', 'aria-label': '关闭', onClick: props.onClose,
             }, '×')),
           h('div', { className: S.modalBody }, props.children),
-          h('div', { className: S.modalFoot }, props.foot)))
+          h('div', { className: S.modalFoot }, props.foot))))
     }
 
     /** 对外档位：勾选这条路由在 picker 里公布哪几个档位，全不勾 = 跟随并集。 */
@@ -955,6 +1028,12 @@ window.__ModuleLoader__.load({
       else if (off > 0) status = { tone: 'warn', text: off + ' 条禁用' }
 
       var head = h('div', { className: S.rhead },
+        h('button', {
+          className: S.chev,
+          title: route.collapsed === true ? '展开这条路由的通道' : '折叠这条路由的通道',
+          'aria-expanded': route.collapsed === true ? 'false' : 'true',
+          onClick: function () { props.onCollapse(route.id, route.collapsed !== true) },
+        }, route.collapsed === true ? '▸' : '▾'),
         h('span', { className: S.id }, route.id),
         h(Pill, { tone: status.tone }, status.text),
         route.hidden ? h(Pill, { tone: 'muted' }, 'picker 里隐藏') : null,
@@ -967,6 +1046,12 @@ window.__ModuleLoader__.load({
               onClick: function () { props.onProbe(route.id) },
             }, '测试')
             : null,
+          h(Button, {
+            mini: true,
+            variant: 'ghost',
+            title: '按最近一次探测结果重排：能通的在前、越快的越前，没测过的次之，失败的垫底',
+            onClick: function () { props.onSortChain(route.id) },
+          }, '按探测排序'),
           h(Button, {
             mini: true,
             variant: 'ghost',
@@ -1020,7 +1105,21 @@ window.__ModuleLoader__.load({
         if (overKey === ch.key) cls += ' mr-over'
 
         var state = null
-        if (ch.disabled) {
+        var probe = ch.probe
+        if (probe !== null && probe !== undefined && probe.ok === false) {
+          // The probe is the only authority on "this model is gone"; a cooldown
+          // that happened to expire says nothing. Rendered next to the fault so
+          // a recovered channel visibly loses the badge.
+          state = h('span', { className: S.chstate },
+            h(Pill, { tone: probe.permanent ? 'bad' : 'warn' },
+              (probe.permanent ? '失效 · ' : '探针失败 · ') + (probe.code || '?')),
+            h(Button, {
+              mini: true,
+              variant: 'ghost',
+              title: probe.message || '重新发一条真实请求',
+              onClick: function () { props.onProbeChannel(ch.key) },
+            }, '重测'))
+        } else if (ch.disabled) {
           state = h('span', { className: S.chstate }, h(Pill, { tone: 'muted' }, '已禁用'))
         } else if (isCooling) {
           state = h('span', { className: S.chstate },
@@ -1162,7 +1261,17 @@ window.__ModuleLoader__.load({
           }, '+ 添加通道'))
       }
 
-      return h('div', { className: S.route }, head, meta, list, addRow, foot)
+      var folded = route.collapsed === true
+        ? h('div', { className: S.foot },
+          channels.length + ' 条通道 · 首 ' + (channels.length > 0 ? channels[0].key : '空')
+          + (cooling > 0 ? ' · 冷却 ' + cooling : '')
+          + (off > 0 ? ' · 禁用 ' + off : ''))
+        : null
+
+      return h('div', { className: S.route + (route.collapsed === true ? ' mr-folded' : '') },
+        head, meta, route.collapsed === true ? null : list,
+        route.collapsed === true ? null : addRow,
+        route.collapsed === true ? folded : foot)
     }
 
     /* ================================================================== *
@@ -1185,6 +1294,7 @@ window.__ModuleLoader__.load({
       var [formOpen, setFormOpen] = useState(false)
       var [catalog, setCatalog] = useState(null)
       var [dlg, setDlg] = useState(null)
+      var [probingBusy, setProbing] = useState(false)
 
       /** The channel catalog is only needed once somebody opens an "add" row. */
       var loadCatalog = function () {
@@ -1253,6 +1363,54 @@ window.__ModuleLoader__.load({
       }
       var onClearAll = function () {
         write('/api/cooldown/clear-all', {}, function (data) { return '清除了 ' + data.cleared + ' 条冷却' }).catch(function () {})
+      }
+      var onCollapse = function (id, collapsed) {
+        write('/api/collapse', { id: id, collapsed: collapsed },
+          (collapsed ? '已折叠 ' : '已展开 ') + id).catch(function () {})
+      }
+      var onCollapseAll = function (collapsed) {
+        write('/api/collapse', { all: true, collapsed: collapsed }, function (data) {
+          return collapsed ? '已折叠 ' + data.count + ' 条路由' : '已全部展开'
+        }).catch(function () {})
+      }
+      var onSortChain = function (id) {
+        return write('/api/chain/sort', { id: id }, function (data) {
+          return data.moved > 0
+            ? '已按探测结果重排「' + id + '」：' + data.moved + ' 条通道换了位置'
+            : '「' + id + '」的顺序已经是最优，没动'
+        }).catch(function () {})
+      }
+      var onProbeChannel = function (key) {
+        return write('/api/probe', { channel: key }, function (data) {
+          var r = data.result || {}
+          if (r.ok === true) return '通道可用：' + key + ' · ' + r.ms + 'ms'
+          return '通道不可用：' + key + ' · ' + ((r.error && r.error.code) || '?')
+        }).catch(function () {})
+      }
+      var onSortAll = function () {
+        return write('/api/chain/sort', {}, function (data) {
+          if (data.moved === 0) return '所有路由的顺序都已经是最优，没动'
+          return '已重排 ' + data.routes + ' 条路由，共 ' + data.moved + ' 条通道换了位置'
+        }).catch(function () {})
+      }
+      var onProbeAll = function () {
+        setProbing(true)
+        say('开始探测全部通道，进度会显示在顶栏…')
+        return write('/api/probe', { all: true }, function (data) {
+          var r = data.report || {}
+          return '探测完成：' + r.probed + ' 条，可用 ' + r.ok + '，失效 ' + r.dead
+            + (r.autoDisabled > 0 ? '，已自动禁用 ' + r.autoDisabled : '')
+        }).catch(function () {}).then(function () { setProbing(false) })
+      }
+      var onCleanInvalid = function (mode) {
+        return write('/api/health', { action: mode }, function (data) {
+          if (mode === 'reset') return '已清空 ' + (data.dropped || 0) + ' 条探测记录'
+          var n = data.changed === undefined
+            ? (data.channels || 0) + (data.global || 0)
+            : data.changed
+          if (mode === 'disable') return '已禁用 ' + n + ' 条失效通道（可在各自行里重新启用）'
+          return '已删除 ' + n + ' 条失效通道'
+        }).catch(function () {})
       }
       var onSubmitRoute = function (draft) {
         return write('/api/route', draft, function (data) {
@@ -1325,10 +1483,16 @@ window.__ModuleLoader__.load({
       }
 
       var opts = state.options || {}
+      var autoProbe = Object.assign({ enabled: true, intervalMs: 1800000, autoDisable: true },
+        opts.autoProbe === undefined ? {} : opts.autoProbe)
       var routes = sortRoutes(state.routes)
       var shown = filterRoutes(routes, needle || '')
       var stat = counts(routes)
       var cooling = coolingCount(routes)
+      var sweep = state.sweep || { running: false, done: 0, total: 0 }
+      var invalid = (state.health || []).filter(function (entry) { return entry.permanent === true })
+      var collapsedCount = (opts.collapsedRoutes || []).length
+      var probing = probingBusy || sweep.running === true
       var pmode = pickerModeOf(opts.picker)
       var byId = {}
       for (var ri = 0; ri < routes.length; ri += 1) byId[routes[ri].id] = routes[ri]
@@ -1349,12 +1513,50 @@ window.__ModuleLoader__.load({
             h('span', null, '可用通道')),
           h('div', { className: S.stat },
             h('b', null, String(cooling)),
-            h('span', null, '冷却数'))),
+            h('span', null, '冷却数')),
+          h('div', { className: S.stat + (invalid.length > 0 ? ' mr-stat-bad' : '') },
+            h('b', null, String(invalid.length)),
+            h('span', null, '失效')),
+          sweep.running === true
+            ? h('div', { className: S.stat },
+              h('b', null, sweep.done + '/' + sweep.total),
+              h('span', null, '探测中'))
+            : null),
         h('div', { className: S.heroActions },
           h(Button, { variant: 'primary', onClick: function () { setFormOpen(!formOpen) } },
             formOpen ? '收起新建' : '新建路由'),
+          h(Button, {
+            disabled: probing,
+            title: '逐条直连探测每个通道（绕过路由），不消耗对话额度',
+            onClick: onProbeAll,
+          }, probing ? '探测中…' : '探测全部'),
+          h(Button, {
+            variant: invalid.length > 0 ? 'primary' : 'ghost',
+            disabled: invalid.length === 0,
+            title: invalid.length === 0
+              ? '还没有探针判定为失效的通道；先点「探测全部」'
+              : '把探针判定已失效的通道标记为禁用（可逆，不删链）',
+            onClick: function () { onCleanInvalid('disable') },
+          }, '一键清理失效' + (invalid.length > 0 ? ' ' + invalid.length : '')),
+          h(Button, {
+            variant: 'ghost',
+            title: '折叠所有路由卡片，只留标题行',
+            onClick: function () { onCollapseAll(collapsedCount === 0) },
+          }, collapsedCount === 0 ? '折叠全部' : '展开全部'),
+          h(Button, {
+            variant: 'ghost',
+            title: '把所有手写路由的链按探测结果重排一遍',
+            onClick: onSortAll,
+          }, '全部按探测排序'),
           h(Button, { onClick: function () { store.reload(); say('已刷新') } }, '刷新'),
-          h(Button, { variant: 'ghost', onClick: onClearAll }, '清空全部冷却')))
+          h(Button, { variant: 'ghost', onClick: onClearAll }, '清空全部冷却'),
+          h(Button, {
+            variant: 'ghost',
+            title: '下载一份 routes.json 备份',
+            onClick: function () {
+              if (typeof window !== 'undefined') window.open(API_BASE + '/api/export', '_blank')
+            },
+          }, '导出')))
 
       var controls = h('div', { className: S.controls },
         h('div', { className: S.cgroup },
@@ -1433,7 +1635,56 @@ window.__ModuleLoader__.load({
               placeholder: '筛选模型 / 通道',
               value: needle === null ? '' : needle,
               onChange: function (ev) { setNeedle(ev.target.value) },
-            }))))
+            }))),
+        h('div', { className: S.cgroup },
+          h('div', { className: S.ctitle },
+            h('b', null, '健康检查'),
+            h('span', null, '定时直连探测每条通道，判定失效的可自动禁用或一键清理')),
+          h('div', { className: S.crow },
+            h(Check, {
+              checked: autoProbe.enabled !== false,
+              label: '定时自动探测',
+              title: '后台按间隔直连每条通道发一次极短请求；不会占用对话',
+              onChange: function (v) { onOptions({ autoProbe: { enabled: v } }) },
+            }),
+            h('select', {
+              className: S.input + ' mr-interval',
+              value: String(autoProbe.intervalMs),
+              title: '探测间隔',
+              onChange: function (ev) { onOptions({ autoProbe: { intervalMs: Number(ev.target.value) } }) },
+            }, [[900000, '15 分钟'], [1800000, '30 分钟'], [3600000, '1 小时'], [21600000, '6 小时']]
+              .map(function (pair) {
+                return h('option', { key: pair[0], value: String(pair[0]) }, pair[1])
+              })),
+            h(Check, {
+              checked: autoProbe.autoDisable !== false,
+              label: '失效自动禁用',
+              title: '定时探测判定为永久失效（模型已下架 / 无权限）时，自动标记为禁用；禁用可逆',
+              onChange: function (v) { onOptions({ autoProbe: { autoDisable: v } }) },
+            }),
+            h(Button, {
+              mini: true,
+              variant: 'ghost',
+              danger: true,
+              disabled: invalid.length === 0,
+              title: '把失效通道从链里彻底删掉（不可逆）',
+              onClick: function () {
+                if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+                    && !window.confirm('从链里彻底删除 ' + invalid.length + ' 条失效通道？这一步不可逆，建议先用「一键清理失效」禁用。')) {
+                  return undefined
+                }
+                return onCleanInvalid('clean')
+              },
+            }, '彻底删除失效'),
+            h(Button, {
+              variant: 'ghost',
+              title: '把所有探针记录清空，下一次探测从零开始',
+              onClick: function () { return onCleanInvalid('reset') },
+            }, '重置探测记录'),
+            sweep.lastAt
+              ? h('span', { className: S.metaTxt }, '上次探测 ' + new Date(sweep.lastAt).toLocaleString()
+                + (sweep.error ? ' · 中断：' + sweep.error : ''))
+              : h('span', { className: S.metaTxt }, '还没探测过'))))
 
       var body
       if (shown.length === 0) {
@@ -1459,6 +1710,9 @@ window.__ModuleLoader__.load({
             onChannel: onChannel,
             onProbe: onProbe,
             onEdit: onEdit,
+            onCollapse: onCollapse,
+            onProbeChannel: onProbeChannel,
+            onSortChain: onSortChain,
             catalog: catalog,
             onNeedCatalog: loadCatalog,
           })
@@ -1513,12 +1767,12 @@ window.__ModuleLoader__.load({
           controls,
           body),
         dialogNode,
-        toast === null ? null : h('div', {
+        toast === null ? null : portal(h('div', {
           className: S.toast + (toast.bad ? ' mr-toast-bad' : ''),
           role: 'status',
         },
           h(Icon, { name: toast.bad ? 'alert' : 'ok', size: 14 }),
-          h('span', null, toast.text)))
+          h('span', null, toast.text))))
     }
 
     /* ================================================================== *
@@ -1536,13 +1790,20 @@ window.__ModuleLoader__.load({
      * ================================================================== */
 
     var CSS = [
-      /* 令牌：全部来自宿主 --dsw-alias-*，每个都带字面回退。 */
-      '.mr-panel{',
+      /* 令牌：全部来自宿主 --dsw-alias-*，每个都带字面回退。
+         声明挂在 `.mr-panel` 和 `.mr-scrim` 两处：弹窗是 portal 到 body 的，
+         不再是 .mr-panel 的后代，变量必须在自己那一层的根上再落一份 ——
+         少一份就是卡片没背景、标题没颜色，看起来整块透明。 */
+      '.mr-panel,.mr-scrim{',
       '--mr-accent:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#2563eb));',
+      '--mr-accent-soft:var(--dsw-alias-brand-primary-soft,rgba(37,99,235,.12));',
       '--mr-good:var(--dsw-alias-state-success-primary,#15803d);',
       '--mr-warn:var(--dsw-alias-state-warning-primary,var(--dsw-alias-state-warn-primary,#b45309));',
+      '--mr-warn-line:var(--dsw-alias-state-warning-primary,rgba(180,83,9,.38));',
+      '--mr-warn-soft:rgba(214,158,46,.12);',
       '--mr-bad:var(--dsw-alias-state-error-primary,#b91c1c);',
       '--mr-fg:var(--dsw-alias-label-primary,#1f2328);',
+      '--mr-fg1:var(--dsw-alias-label-primary,#1f2328);',
       '--mr-fg2:var(--dsw-alias-label-secondary,#5b616b);',
       '--mr-fg3:var(--dsw-alias-label-tertiary,#6b717b);',
       '--mr-line:var(--dsw-alias-border-l1,rgba(127,127,127,.22));',
@@ -1551,6 +1812,8 @@ window.__ModuleLoader__.load({
       '--mr-surface:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.05));',
       '--mr-surface2:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.09));',
       '--mr-solid:var(--dsw-alias-bg-layer-3,#fbfbfc);',
+      '--mr-bg1:var(--dsw-alias-bg-layer-3,#fbfbfc);',
+      '--mr-bg2:var(--dsw-alias-bg-layer-2,#f4f5f7);',
       '--mr-hover:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1));',
       '--mr-danger-hover:var(--dsw-alias-interactive-bg-hover-danger,rgba(185,28,28,.08));',
       '--mr-on-accent:var(--dsw-alias-label-on-accent,#fff);',
@@ -1559,23 +1822,31 @@ window.__ModuleLoader__.load({
       '--mr-e1:0 1px 2px rgba(16,24,40,.06);',
       '--mr-e2:0 8px 20px rgba(16,24,40,.12);',
       '--mr-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"PingFang SC","Microsoft YaHei",monospace;',
+      '}',
+      '.mr-panel{',
       'display:flex;flex-direction:column;box-sizing:border-box;',
       'height:100%;min-height:0;max-width:100%;overflow:auto;padding:16px 18px 56px;',
       'color:var(--mr-fg);font-size:13px;line-height:1.55;',
       'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;',
       '-webkit-font-smoothing:antialiased}',
       '@media (prefers-color-scheme:dark){',
-      '.mr-panel{',
+      '.mr-panel,.mr-scrim{',
       '--mr-accent:var(--dsw-alias-brand-primary,var(--dsw-alias-state-business-primary,#60a5fa));',
+      '--mr-accent-soft:var(--dsw-alias-brand-primary-soft,rgba(96,165,250,.16));',
       '--mr-good:var(--dsw-alias-state-success-primary,#4ade80);',
       '--mr-warn:var(--dsw-alias-state-warning-primary,var(--dsw-alias-state-warn-primary,#fbbf24));',
+      '--mr-warn-line:var(--dsw-alias-state-warning-primary,rgba(251,191,36,.4));',
+      '--mr-warn-soft:rgba(251,191,36,.12);',
       '--mr-bad:var(--dsw-alias-state-error-primary,#f87171);',
       '--mr-fg:var(--dsw-alias-label-primary,#e8e8e8);',
+      '--mr-fg1:var(--dsw-alias-label-primary,#e8e8e8);',
       '--mr-fg2:var(--dsw-alias-label-secondary,#a3a9b3);',
       '--mr-fg3:var(--dsw-alias-label-tertiary,#9aa1ab);',
       '--mr-surface:var(--dsw-alias-bg-layer-1,rgba(255,255,255,.04));',
       '--mr-surface2:var(--dsw-alias-bg-layer-2,rgba(255,255,255,.08));',
       '--mr-solid:var(--dsw-alias-bg-layer-3,#1b1e22);',
+      '--mr-bg1:var(--dsw-alias-bg-layer-3,#1b1e22);',
+      '--mr-bg2:var(--dsw-alias-bg-layer-2,#22262c);',
       '--mr-hover:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));',
       '--mr-danger-hover:var(--dsw-alias-interactive-bg-hover-danger,rgba(248,113,113,.12));',
       '--mr-e1:0 1px 2px rgba(0,0,0,.45);',
@@ -1583,6 +1854,7 @@ window.__ModuleLoader__.load({
       '}',
       '}',
       '.mr-panel *{box-sizing:border-box}',
+      '.mr-scrim *{box-sizing:border-box}',
       '.mr-page{display:flex;flex-direction:column;gap:14px;min-width:0;container-type:inline-size}',
       '.mr-spacer{flex:1 1 auto;min-width:8px}',
       '.mr-ico{display:block;flex:none}',
@@ -1680,6 +1952,15 @@ window.__ModuleLoader__.load({
       'transition:border-color .16s ease,box-shadow .16s ease}',
       '.mr-route:hover{border-color:var(--mr-line2);box-shadow:var(--mr-e2)}',
       '.mr-rhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+      '.mr-chev{flex:none;width:18px;height:18px;padding:0;display:grid;place-items:center;',
+      'font-size:10px;line-height:1;color:var(--mr-fg2);background:var(--mr-bg2);',
+      'border:1px solid var(--mr-line);border-radius:5px;cursor:pointer}',
+      '.mr-chev:hover{color:var(--mr-accent);border-color:var(--mr-line3)}',
+      '.mr-chev:focus-visible{outline:2px solid var(--mr-accent);outline-offset:1px}',
+      '.mr-folded{gap:6px}',
+      '.mr-stat-bad b{color:var(--mr-bad)}',
+      '.mr-stat-bad span{color:var(--mr-bad)}',
+      '.mr-interval{flex:none;width:auto;min-width:96px}',
       '.mr-id{font-family:var(--mr-mono);font-size:13px;font-weight:650;letter-spacing:.01em;',
       'min-width:0;overflow-wrap:anywhere}',
       '.mr-ractions{display:flex;align-items:center;gap:4px;margin-left:auto;flex:none}',
@@ -1744,8 +2025,8 @@ window.__ModuleLoader__.load({
       'border:1px solid var(--mr-bad);color:var(--mr-bad);background:var(--mr-solid)}',
       '.mr-err-actions{display:flex;gap:8px}',
 
-      /* ── Toast：fixed 右下角，不顶开页面 ── */
-      '.mr-toast{position:fixed;right:16px;bottom:16px;z-index:40;display:flex;align-items:flex-start;gap:8px;',
+      /* ── Toast：fixed 右下角，不顶开页面；同样 portal 到 body，否则会被设置弹窗裁掉 ── */
+      '.mr-toast{position:fixed;right:16px;bottom:16px;z-index:1400;display:flex;align-items:flex-start;gap:8px;',
       'max-width:min(420px,calc(100vw - 32px));padding:9px 12px;border-radius:10px;',
       'border:1px solid var(--mr-line2);background:var(--mr-solid);box-shadow:var(--mr-e2);',
       'color:var(--mr-fg);font-size:12px;line-height:1.5}',
@@ -1806,9 +2087,16 @@ window.__ModuleLoader__.load({
       'background:var(--mr-accent-soft);color:var(--mr-accent);white-space:nowrap}',
 
       /* 弹窗：一个 scrim + 一张卡，卡片自己滚动，头部和底部不动。 */
-      '.mr-scrim{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;',
-      'padding:24px;background:rgba(8,10,14,.42);backdrop-filter:blur(2px);animation:mr-fade .12s ease-out}',
-      '.mr-modal{display:flex;flex-direction:column;width:min(560px,100%);max-height:min(78vh,720px);',
+      /* 1300 是宿主弹窗层（1100–1250）之上、宿主调试浮层（10000+）之下的一档；
+         这个 scrim 是 portal 到 body 的，所以只在 body 那一层参与比较。 */
+      '.mr-scrim{position:fixed;inset:0;z-index:1300;display:flex;align-items:center;justify-content:center;',
+      'padding:24px;background:rgba(8,10,14,.42);backdrop-filter:blur(2px);animation:mr-fade .12s ease-out;',
+      /* 这一层是弹窗的根：它已经不在 .mr-panel 里，字色、字号、字体都得自己立一份，
+         否则继承到的是宿主页面的正文色（浅底浅字 = 看不清）。 */
+      'color:var(--mr-fg);font-size:13px;line-height:1.55;',
+      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;',
+      '-webkit-font-smoothing:antialiased}',
+      '.mr-modal{isolation:isolate;display:flex;flex-direction:column;width:min(560px,100%);max-height:min(78vh,720px);',
       'border:1px solid var(--mr-line);border-radius:14px;background:var(--mr-bg1);',
       'box-shadow:0 18px 48px rgba(0,0,0,.28);overflow:hidden;animation:mr-rise .16s ease-out}',
       '.mr-modalhead{display:flex;align-items:center;gap:10px;padding:14px 16px 10px;border-bottom:1px solid var(--mr-line)}',
@@ -1840,15 +2128,18 @@ window.__ModuleLoader__.load({
       '.mr-aliasrow{display:flex;align-items:center;gap:6px;min-width:0}',
       '.mr-aliasrow .mr-input{flex:1 1 0;min-width:0}',
       '.mr-arrow{flex:none;color:var(--mr-fg3);font-size:11px}',
-      '@keyframes mr-fade{from{opacity:0}to{opacity:1}}',
-      '@keyframes mr-rise{from{opacity:0;transform:translateY(6px) scale(.99)}to{opacity:1;transform:none}}',
+      /* 入场只做「亮一点、抬一点」，不是从 0 开始淡入：
+         动画一旦被环境暂停/不推进（无头渲染、窗口在后台、宿主的 motion 开关），
+         从 0 开始的淡入就等于把弹窗永久留在透明状态。保留可读的起始值更安全。 */
+      '@keyframes mr-fade{from{opacity:.35}to{opacity:1}}',
+      '@keyframes mr-rise{from{opacity:.55;transform:translateY(4px) scale(.995)}to{opacity:1;transform:none}}',
       '@media (max-width:560px){',
       '.mr-panel{padding:12px 12px 48px}',
       '.mr-scrim{padding:12px}',
       '.mr-modal{max-height:86vh}',
       '}',
       '@media (prefers-reduced-motion:reduce){',
-      '.mr-panel *{transition:none;animation:none}',
+      '.mr-panel *,.mr-scrim *{transition:none;animation:none}',
       '}',
     ].join('')
 

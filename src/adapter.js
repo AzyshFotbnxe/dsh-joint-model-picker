@@ -31,8 +31,16 @@ const VISIBLE_CHUNKS = new Set([
   'block-end',
 ])
 
-function failureOf(error) {
-  if (error && typeof error === 'object') {
+/**
+ * Failures that come from the host rather than from the channel.
+ *
+ * Cordis throws `cannot get required service "llm" in inactive context` once the
+ * plugin's fiber is gone; anything routed through a disposed context fails the
+ * same way. None of it is a statement about the provider.
+ */
+const INFRASTRUCTURE_FAILURE = /inactive context|context (?:is )?(?:inactive|disposed)|disposed context|plugin (?:was )?(?:unloaded|disposed)/i
+
+function failureOf(error) {  if (error && typeof error === 'object') {
     return {
       code: typeof error.code === 'string' ? error.code : 'UPSTREAM_THROWN',
       message: typeof error.message === 'string' ? error.message : String(error),
@@ -54,6 +62,65 @@ function isFailureReason(reason) {
   return reason?.kind === 'error' || reason?.kind === 'aborted'
 }
 
+/**
+ * Failures that mean "this channel will never answer again as configured".
+ *
+ * The distinction is the whole point of the health sweep: a rate limit, a
+ * timeout or a 5xx says *come back later*, so reacting to it would delete a
+ * perfectly good channel during a bad minute. A 401/403 means the credential is
+ * gone, a 404 or `MODEL_NOT_FOUND` means the id no longer exists, and a 400 on a
+ * probe that only sends "ping" means the channel rejects the request shape —
+ * none of those heal on their own.
+ */
+const PERMANENT_CODES = new Set([
+  'AUTH',
+  'AUTHENTICATION_FAILED',
+  'UNAUTHORIZED',
+  'FORBIDDEN',
+  'PERMISSION_DENIED',
+  'INSUFFICIENT_PERMISSION',
+  'NOT_FOUND',
+  'MODEL_NOT_FOUND',
+  'MODEL_GONE',
+  'NO_SUCH_MODEL',
+  'PROVIDER_NOT_FOUND',
+  'INVALID_MODEL',
+  'INVALID_API_KEY',
+  'INVALID_KEY',
+  'BAD_REQUEST',
+  'INVALID_REQUEST',
+  'INVALID_PARAMETER',
+  'UNSUPPORTED',
+  'UNSUPPORTED_PARAMETER',
+  'DEPRECATED',
+  'GONE',
+])
+
+const PERMANENT_STATUSES = new Set([400, 401, 402, 403, 404, 410, 422])
+
+/**
+ * @param {{code?: string, message?: string, status?: number}|undefined} failure
+ * @returns {boolean} true when the channel is dead rather than busy.
+ */
+export function isPermanentProbeFailure(failure) {
+  if (failure === undefined || failure === null) return false
+  const code = String(failure.code ?? '').toUpperCase()
+  if (PERMANENT_CODES.has(code)) return true
+  const status = Number(failure.status ?? failure.statusCode)
+  if (Number.isFinite(status) && PERMANENT_STATUSES.has(status)) return true
+  // A channel that answers "this model is not served here" in prose, with no
+  // code at all, is still dead; match the id-shaped part of the message.
+  const text = String(failure.message ?? '').toLowerCase()
+  return /model[^\n]{0,40}(not found|does not exist|unknown|unsupported|deprecated)/.test(text)
+}
+
+/** `provider/model` for a chain entry, whether parsed or still a string. */
+function keyOf(entry) {
+  if (typeof entry === 'string') return entry
+  if (entry === null || entry === undefined) return ''
+  return entry.raw ?? `${entry.provider}/${entry.model}`
+}
+
 export class RouterAdapter {
   /**
    * @param {object} init - `{ ctx, store, logger }`.
@@ -66,7 +133,22 @@ export class RouterAdapter {
     this.infoCache = new Map()
     /** Last dispatch attempts per canonical model, for the status surface. */
     this.lastDispatch = new Map()
+    /** Sweep progress: read by the panel while a health check is running. */
+    this.sweep = { running: false, total: 0, done: 0, startedAt: 0, lastAt: 0, lastCount: 0, error: undefined }
+    /** Set by the plugin's dispose hook: a probe after that cannot reach `llm`. */
+    this.disposed = false
     this.metadataTtlMs = 120000
+  }
+
+  /**
+   * Called from the plugin's dispose hook.
+   *
+   * Cordis throws `cannot get required service "llm" in inactive context` once
+   * the fiber is gone, so a probe still in flight must be recognised for what it
+   * is: the host going away, not a broken provider.
+   */
+  dispose() {
+    this.disposed = true
   }
 
   /** @param {string} provider - this adapter's route name. */
@@ -506,6 +588,180 @@ export class RouterAdapter {
     }
   }
 
+  /**
+   * Ask one channel, directly, whether it still answers.
+   *
+   * Bypasses the router on purpose: a sweep that went through `stream()` would
+   * only ever prove that *the chain* works, and the chain's first live channel
+   * would answer for everybody. This calls the host's `llm.stream()` under the
+   * channel's own provider id, so the answer is about that channel's
+   * credential, model id and protocol — the three things that actually break.
+   *
+   * @param {string} provider - the channel's provider id.
+   * @param {string} model - the channel's model id.
+   * @param {{timeoutMs?: number, maxTokens?: number, prompt?: string}} [options]
+   * @returns {Promise<object>} the report, also stored in `state.health`.
+   */
+  async probeChannel(provider, model, options = {}) {
+    const key = `${provider}/${model}`
+    if (this.disposed === true) {
+      return { key, provider, model, ok: false, skipped: true, ms: 0, text: '', error: { code: 'DISPOSED', message: 'plugin context is gone' }, permanent: false, health: null }
+    }
+    const auto = this.store.options.autoProbe
+    const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : auto.timeoutMs
+    const started = Date.now()
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let failure
+    let text = ''
+    try {
+      for await (const chunk of this.ctx.llm.stream({
+        provider,
+        model,
+        maxTokens: options.maxTokens ?? 32,
+        messages: [{
+          role: 'user',
+          content: [{ type: 'text', text: options.prompt ?? 'Reply with the single word: ping' }],
+        }],
+        signal: controller.signal,
+      })) {
+        if (chunk?.type === 'text-delta') text += chunk.text ?? ''
+        else if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') failure = chunk.reason.failure ?? { code: 'UPSTREAM_ERROR' }
+        else if (chunk?.type === 'finish' && chunk.reason?.kind === 'aborted') failure = { code: 'ABORTED', message: 'probe aborted' }
+      }
+    } catch (error) {
+      failure = failureOf(error)
+      if (controller.signal.aborted) failure = { code: 'TIMEOUT', message: `no answer in ${timeoutMs}ms` }
+    } finally {
+      clearTimeout(timer)
+    }
+    const ms = Date.now() - started
+    // A failure the host caused — the plugin was reloaded or the process is
+    // shutting down and the service context is gone — says nothing about the
+    // channel. Recording it used to paint every badge red at once, so it is
+    // reported as `skipped` and never persisted.
+    if (failure !== undefined && INFRASTRUCTURE_FAILURE.test(failure.message ?? '')) {
+      return { key, provider, model, ok: false, skipped: true, ms, text: '', error: failure, permanent: false, health: null }
+    }
+    const permanent = isPermanentProbeFailure(failure)
+    const health = this.store.recordHealth(key, {
+      ok: failure === undefined,
+      ms,
+      code: failure?.code,
+      message: failure?.message,
+      permanent,
+    })
+    return { key, provider, model, ok: failure === undefined, ms, text: text.trim().slice(0, 120), error: failure, permanent, health }
+  }
+
+  /**
+   * Probe every channel that appears in some route, a few at a time.
+   *
+   * `scheduled` runs take the gentler path: a channel probed within
+   * `staleMs` is skipped, and a channel that is already switched off is only
+   * rechecked once every four windows — otherwise `autoDisable` would create a
+   * growing set of channels nobody ever tests again, and a channel that comes
+   * back to life could never return.
+   *
+   * @param {{scheduled?: boolean, staleMs?: number, includeDisabled?: boolean, onResult?: Function}} [options]
+   * @returns {Promise<object>} `{ total, probed, ok, failed, dead, skipped, results }`.
+   */
+  async probeAllChannels(options = {}) {
+    if (this.sweep.running) return { ...this.sweep, skipped: true, results: [] }
+    const config = this.store.options.autoProbe
+    const scheduled = options.scheduled === true
+    const staleMs = Number.isFinite(options.staleMs) ? options.staleMs : (scheduled ? config.intervalMs : 0)
+    const now = Date.now()
+    const table = await this.store.table()
+    const referenced = new Set()
+    const targets = []
+    for (const route of table.values()) {
+      const off = new Set(Array.isArray(route.disabled) ? route.disabled : [])
+      for (const entry of route.chain ?? []) {
+        const key = keyOf(entry)
+        if (key === '') continue
+        referenced.add(key)
+        const provider = typeof entry === 'string' ? key.slice(0, key.indexOf('/')) : entry.provider
+        if (provider === undefined || provider === '' || provider === this.store.options.provider) continue
+        if (this.store.options.denyProviders.includes(provider)) continue
+        if (off.has(key) && options.includeDisabled === false) continue
+        const window = off.has(key) ? Math.max(staleMs, 60000) * 4 : staleMs
+        const record = this.store.state.health[key]
+        if (window > 0 && record !== undefined && now - record.at < window) continue
+        targets.push({ key, provider, model: typeof entry === 'string' ? key.slice(key.indexOf('/') + 1) : entry.model })
+      }
+    }
+    // A channel that left every chain keeps no history.
+    this.store.pruneHealth(referenced)
+
+    this.sweep = {
+      running: true,
+      total: targets.length,
+      done: 0,
+      startedAt: Date.now(),
+      lastAt: this.sweep.lastAt,
+      lastCount: this.sweep.lastCount,
+      error: undefined,
+    }
+    const results = []
+    let cursor = 0
+    let aborted = false
+    const width = Math.min(config.concurrency, Math.max(1, targets.length))
+    const worker = async () => {
+      while (cursor < targets.length && !aborted) {
+        const item = targets[cursor]
+        cursor += 1
+        let result
+        try {
+          result = await this.probeChannel(item.provider, item.model)
+        } catch (error) {
+          result = { key: item.key, ok: false, error: failureOf(error), permanent: false, ms: 0 }
+        }
+        // The host took the context away: every remaining probe would fail the
+        // same way, so stop instead of writing a hundred identical verdicts.
+        if (result.skipped === true) {
+          aborted = true
+          this.sweep.error = result.error?.message ?? 'probe context went away'
+          break
+        }
+        results.push(result)
+        this.sweep.done = results.length
+        if (typeof options.onResult === 'function') {
+          try { options.onResult(result) } catch { /* a listener must not break the sweep */ }
+        }
+      }
+    }
+    try {
+      if (targets.length > 0) await Promise.all(Array.from({ length: width }, worker))
+    } catch (error) {
+      this.sweep.error = String(error?.message ?? error)
+    } finally {
+      this.sweep.running = false
+      this.sweep.lastAt = Date.now()
+      this.sweep.lastCount = results.length
+    }
+    const dead = results.filter(entry => entry.ok === false && entry.permanent === true).map(entry => entry.key)
+    const failed = results.filter(entry => entry.ok === false).length
+    if (scheduled && config.autoDisable && dead.length > 0) {
+      const applied = this.store.disableChannels(dead)
+      if (applied.channels > 0) {
+        this.logger?.info?.(`joint-model-picker: switched off ${applied.channels} dead channel(s) in ${applied.routes} route(s): ${dead.join(', ')}`)
+      }
+    }
+    return {
+      total: targets.length,
+      probed: results.length,
+      ok: results.length - failed,
+      failed,
+      dead: dead.length,
+      deadKeys: dead,
+      results,
+      aborted,
+      at: this.sweep.lastAt,
+      autoDisabled: scheduled && config.autoDisable ? dead.length : 0,
+    }
+  }
+
   /** Snapshot for the status tool: what the table resolves to right now. */
   async status() {
     const table = await this.store.table()
@@ -536,7 +792,7 @@ export class RouterAdapter {
         lastDispatch: this.lastDispatch.get(route.id),
       })
     }
-    return { provider: this.store.options.provider, routes: rows, state: this.store.snapshot() }
+    return { provider: this.store.options.provider, routes: rows, state: this.store.snapshot(), sweep: { ...this.sweep } }
   }
 }
 

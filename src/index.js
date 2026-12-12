@@ -173,6 +173,55 @@ export function apply(ctx, config = {}) {
       writeSnapshot(store.dir, { at: new Date().toISOString(), provider: store.options.provider, error: String(error?.message ?? error) })
     })
 
+  // ---- scheduled health sweep -------------------------------------------------
+  //
+  // A `setTimeout` chain, not `setInterval`: the panel can change the interval
+  // or switch the sweep off at any moment, and only re-reading the options on
+  // every tick makes that take effect without restarting the host. The first
+  // tick is deliberately late — a machine that starts with 190 channels should
+  // not fire 190 probes before the window has even painted.
+  let sweepTimer
+  let sweepStopped = false
+  const armSweep = (delayMs) => {
+    if (sweepStopped) return
+    clearTimeout(sweepTimer)
+    sweepTimer = setTimeout(runSweep, delayMs)
+    sweepTimer.unref?.()
+  }
+  const runSweep = async () => {
+    if (sweepStopped) return
+    const config = store.options.autoProbe
+    if (!config.enabled || config.intervalMs <= 0) {
+      // Idle re-check every minute, so switching it on in the panel works.
+      armSweep(60000)
+      return
+    }
+    try {
+      const report = await adapter.probeAllChannels({ scheduled: true, staleMs: config.intervalMs })
+      if (report.aborted === true) {
+        // The host is going away; the next instance will arm its own timer.
+        logger?.info?.('joint-model-picker: health sweep stopped — the plugin context is gone')
+        return
+      }
+      if (report.probed > 0) {
+        logger?.info?.(`joint-model-picker: health sweep probed ${report.probed}/${report.total} channel(s) — ${report.ok} ok, ${report.failed} failed, ${report.dead.length} dead`)
+      }
+    } catch (error) {
+      logger?.warn?.(`joint-model-picker: health sweep failed: ${error?.message ?? error}`)
+    }
+    armSweep(Math.max(60000, store.options.autoProbe.intervalMs))
+  }
+  armSweep(120000)
+  try {
+    ctx.effect?.(() => () => {
+      sweepStopped = true
+      clearTimeout(sweepTimer)
+      adapter.dispose?.()
+    })
+  } catch {
+    // `effect` is optional; a host without it just leaves the timer running.
+  }
+
   // The panel: a prefix route on the host webserver plus the JSON API behind
   // it. Attached after the adapter is live so `/api/state` never answers from a
   // half-built table, and before `provide` so a diagnostic caller sees the

@@ -75,12 +75,60 @@ export const DEFAULT_OPTIONS = {
   maxSessionSticky: 64,
   providerPriority: [],
   denyProviders: ['router'],
+  /**
+   * Channels switched off everywhere, not only inside one chain.
+   *
+   * A route's own `disabled` array can only cover a channel that sits in that
+   * route. Plenty of channels never sit in any chain — they exist only as
+   * discovered models — and those have nowhere to be switched off. This list is
+   * that somewhere: `table()` drops every key named here, whichever road it
+   * would have taken into a chain.
+   */
+  disabledChannels: [],
+  /**
+   * Channels removed everywhere, chain or not.
+   *
+   * The destructive twin of `disabledChannels`: 一键清理失效 with `delete`
+   * writes here, so neither a written chain nor a discovered model can bring
+   * the key back. One line in routes.json undoes it.
+   */
+  hiddenChannels: [],
   stripPrefixes: [],
   stripSuffixes: [],
   probeOnStart: false,
   probeModel: undefined,
   probeEffort: undefined,
   probeTimeoutMs: 30000,
+  /**
+   * Scheduled health sweep.
+   *
+   * Every `intervalMs` the adapter probes each channel that appears in some
+   * chain and writes the answer into `state.health`. A channel that answers
+   * with a *permanent* failure (401/403/404, unknown model, bad request) is
+   * switched off by `autoDisable`; a rate limit or a timeout is left alone,
+   * because those are exactly what the cooldown is for.
+   *
+   * `intervalMs: 0` or `enabled: false` stops the timer — the panel still
+   * offers a manual sweep, which is the only way to run this on a metered
+   * connection.
+   */
+  /**
+   * Routes whose card is drawn folded in the panel.
+   *
+   * A plain id list rather than a per-route flag: a discovered route has no entry
+   * in `routes.json` until somebody edits it, and folding a card must not be the
+   * thing that materialises 160 of them into the file.
+   *
+   * @type {string[]}
+   */
+  collapsedRoutes: [],
+  autoProbe: {
+    enabled: true,
+    intervalMs: 1800000,
+    autoDisable: true,
+    concurrency: 3,
+    timeoutMs: 20000,
+  },
   /**
    * Model-picker filter, off unless configured:
    * `{ mode: 'keep'|'hide', list: string[], alwaysVisible?: string[] }`.
@@ -286,6 +334,15 @@ export class RouteStore {
     out.maxSessionSticky = Number.isFinite(out.maxSessionSticky) && out.maxSessionSticky > 0
       ? Math.floor(out.maxSessionSticky)
       : DEFAULT_OPTIONS.maxSessionSticky
+    out.autoProbe = normalizeAutoProbe(out.autoProbe)
+    out.disabledChannels = normalizeKeyList(out.disabledChannels)
+    out.hiddenChannels = normalizeKeyList(out.hiddenChannels)
+    out.collapsedRoutes = Array.isArray(out.collapsedRoutes)
+      ? out.collapsedRoutes
+        .filter(entry => typeof entry === 'string' && entry.trim() !== '')
+        .map(entry => entry.trim())
+        .filter((entry, index, all) => all.indexOf(entry) === index)
+      : []
     return out
   }
 
@@ -314,7 +371,23 @@ export class RouteStore {
         at: Number.isFinite(value.at) ? value.at : 0,
       }
     }
-    return { lastGood, sessions, faults }
+    const health = {}
+    for (const [key, value] of Object.entries(state.health ?? {})) {
+      if (!value || typeof value !== 'object') continue
+      if (typeof key !== 'string' || key.indexOf('/') === -1) continue
+      health[key] = {
+        ok: value.ok === true,
+        at: Number.isFinite(value.at) ? value.at : 0,
+        ms: Number.isFinite(value.ms) ? value.ms : 0,
+        ...typeof value.code === 'string' ? { code: value.code } : {},
+        ...typeof value.message === 'string' ? { message: value.message.slice(0, 240) } : {},
+        // A permanent failure is the only kind that may be auto-disabled:
+        // "rate limited" and "timed out" both mean the channel is reachable.
+        permanent: value.permanent === true,
+        fails: Number.isFinite(value.fails) ? value.fails : 0,
+      }
+    }
+    return { lastGood, sessions, faults, health }
   }
 
   /** Write the learned state back, coalescing bursts into one write. */
@@ -332,9 +405,45 @@ export class RouteStore {
     this.saveTimer.unref?.()
   }
 
-  /** Persist the resolved table, so the next machine starts from a real table. */
-  persistRoutes(table) {
+  /**
+   * Copy `routes.json` aside before an operation that rewrites its order.
+   *
+   * Sorting by probe result is the one bulk edit with no undo: the chain order
+   * *is* the priority, so a sort silently changes which channel answers first.
+   * A dated copy costs 6 KB and makes the button safe to press.
+   *
+   * @param {string} tag - short label, e.g. `sort`.
+   * @returns {string|undefined} the copy's path.
+   */
+  backupRoutes(tag = 'bak') {
     try {
+      const now = new Date()
+      const pad = value => String(value).padStart(2, '0')
+      // Local time, not ISO/UTC: the person reading the directory compares it
+      // with the clock on their taskbar, not with a Z suffix.
+      const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+        + `T${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
+      const target = `${this.files.routes}.bak-${tag}-${stamp}`
+      fs.copyFileSync(this.files.routes, target)
+      // Keep the last five copies of each kind: enough to walk back a mistake,
+      // few enough that the directory stays readable.
+      const dir = path.dirname(this.files.routes)
+      const base = path.basename(this.files.routes)
+      const mine = fs.readdirSync(dir)
+        .filter(name => name.startsWith(`${base}.bak-${tag}-`))
+        .sort()
+      for (const stale of mine.slice(0, Math.max(0, mine.length - 5))) {
+        try { fs.unlinkSync(path.join(dir, stale)) } catch (err) { /* leave it */ }
+      }
+      return target
+    } catch (error) {
+      this.logger?.warn?.('joint-model-picker: cannot back up routes.json')
+      return undefined
+    }
+  }
+
+  /** Persist the resolved table, so the next machine starts from a real table. */
+  persistRoutes(table) {    try {
       writeJson(this.files.routes, { ...this.options, routes: table })
     } catch (error) {
       this.logger?.warn?.('joint-model-picker: cannot write routes.json')
@@ -411,6 +520,15 @@ export class RouteStore {
     if (this.routesCache.pending !== undefined) return this.routesCache.pending
     const pending = (async () => {
       const explicit = new Map()
+      // Two global lists, applied at the one place where every road into a
+      // chain converges: `hiddenChannels` (deleted by 一键清理失效) and
+      // `disabledChannels` (switched off). A channel reachable only as a
+      // discovered model has no route to hold its `disabled` flag, so this is
+      // the only layer that can silence it.
+      const off = new Set(this.options.disabledChannels ?? [])
+      const gone = new Set(this.options.hiddenChannels ?? [])
+      const keyOf = entry => entry.raw ?? `${entry.provider}/${entry.model}`
+      const keepable = entry => !off.has(keyOf(entry)) && !gone.has(keyOf(entry))
       for (const [id, route] of Object.entries(this.options.routes)) {
         if (route.hidden) continue
         explicit.set(id, {
@@ -422,7 +540,7 @@ export class RouteStore {
           channelEfforts: route.channelEfforts,
           ...Array.isArray(route.publish) && route.publish.length > 0 ? { publish: route.publish } : {},
           ...route.channelPolicy === undefined ? {} : { channelPolicy: route.channelPolicy },
-          chain: route.chain.map(parseCandidate).filter(Boolean),
+          chain: route.chain.map(parseCandidate).filter(Boolean).filter(keepable),
           // Channels kept in the chain but switched off: still listed in the
           // panel so they can be switched back on, never handed to dispatch.
           disabled: Array.isArray(route.disabled) ? route.disabled : [],
@@ -440,6 +558,7 @@ export class RouteStore {
         .filter(row => row.canonical.length > 0)
         .sort((a, b) => rank(a.provider) - rank(b.provider) || a.id.localeCompare(b.id))
       for (const row of rows) {
+        if (off.has(`${row.provider}/${row.id}`) || gone.has(`${row.provider}/${row.id}`)) continue
         if (!discovered.has(row.canonical)) discovered.set(row.canonical, [])
         const chain = discovered.get(row.canonical)
         if (!chain.some(entry => entry.provider === row.provider && entry.model === row.id)) chain.push(row)
@@ -620,6 +739,231 @@ export class RouteStore {
     return true
   }
 
+  /**
+   * Record the answer of one channel probe.
+   *
+   * Health is cumulative on purpose: `fails` counts consecutive non-answers so
+   * the panel can say "失败 3 次" instead of only the last code, and a success
+   * resets it to zero. A success also clears the cooldown, because a probe that
+   * answered is stronger evidence than a cooldown timer.
+   *
+   * @param {string} key - `provider/model`.
+   * @param {{ok: boolean, ms?: number, code?: string, message?: string, permanent?: boolean}} result
+   * @returns {object} the stored record.
+   */
+  recordHealth(key, result) {
+    const previous = this.state.health[key]
+    const ok = result.ok === true
+    const record = {
+      ok,
+      at: Date.now(),
+      ms: Number.isFinite(result.ms) ? result.ms : 0,
+      ...ok ? {} : { code: typeof result.code === 'string' ? result.code : 'PROBE_FAILED' },
+      ...!ok && typeof result.message === 'string' ? { message: result.message.slice(0, 240) } : {},
+      permanent: ok ? false : result.permanent === true,
+      fails: ok ? 0 : (previous?.fails ?? 0) + 1,
+    }
+    this.state.health[key] = record
+    if (ok) delete this.state.faults[key]
+    this.persist()
+    return record
+  }
+
+  /**
+   * Drop health records for channels nothing references any more.   *
+   * Called after a sweep with the set of live keys: without it, every channel
+   * somebody ever added would keep a row in `state.json` forever.
+   *
+   * @param {Set<string>|string[]} live - keys still present in some chain.
+   * @returns {number} how many records were dropped.
+   */
+  pruneHealth(live) {
+    const keep = live instanceof Set ? live : new Set(live ?? [])
+    let dropped = 0
+    for (const key of Object.keys(this.state.health)) {
+      if (keep.has(key)) continue
+      delete this.state.health[key]
+      dropped += 1
+    }
+    if (dropped > 0) this.persist()
+    return dropped
+  }
+
+  /**
+   * Forget every health record.
+   *
+   * A probe that fails for a reason outside the channel — the host is shutting
+   * down, the plugin was reloaded mid-sweep — is not evidence about the
+   * channel, so the record it leaves behind is noise. This clears the board so
+   * the next sweep starts from nothing instead of showing a hundred "failed"
+   * badges that all mean the same thing.
+   *
+   * @returns {number} how many records were dropped.
+   */
+  clearHealth() {
+    const count = Object.keys(this.state.health).length
+    this.state.health = {}
+    if (count > 0) this.persist()
+    return count
+  }
+
+  /**
+   * Bring one channel back everywhere: inside chains and globally.
+   *
+   * Re-enabling a channel has to lift both switches, otherwise a key deleted by
+   * 一键清理失效 would look enabled in the panel while `table()` kept dropping
+   * it — the worst possible state, because the row would be a lie.
+   *
+   * @param {string} key - `provider/model`.
+   * @returns {{routes: number, global: boolean}}
+   */
+  enableChannel(key) {
+    const routes = this.options.routes
+    let touchedRoutes = 0
+    for (const [id, route] of Object.entries(routes)) {
+      const disabled = Array.isArray(route.disabled) ? route.disabled : []
+      if (disabled.indexOf(key) === -1) continue
+      const next = disabled.filter(entry => entry !== key)
+      const copy = { ...route }
+      if (next.length > 0) copy.disabled = next
+      else delete copy.disabled
+      routes[id] = copy
+      touchedRoutes += 1
+    }
+    const off = (this.options.disabledChannels ?? []).filter(entry => entry !== key)
+    const gone = (this.options.hiddenChannels ?? []).filter(entry => entry !== key)
+    const global = off.length !== (this.options.disabledChannels ?? []).length
+      || gone.length !== (this.options.hiddenChannels ?? []).length
+    this.options.disabledChannels = off
+    this.options.hiddenChannels = gone
+    if (touchedRoutes > 0 || global) {
+      this.options.routes = routes
+      this.persistRoutes(routes)
+      this.invalidate()
+    }
+    return { routes: touchedRoutes, global }
+  }
+
+  /**
+   * Switch these channels off in every route that carries them.
+   *
+   * `disable` is the reversible half of cleanup: the key stays in `chain`, so the
+   * panel still lists it and one click brings it back. This is what the scheduled
+   * sweep applies when a channel answers with a permanent failure.
+   *
+   * @param {Iterable<string>} keys - `provider/model` keys.
+   * @returns {{routes: number, channels: number}}
+   */
+  disableChannels(keys) {
+    const wanted = new Set(keys)
+    if (wanted.size === 0) return { routes: 0, channels: 0, global: 0 }
+    const routes = this.options.routes
+    let touchedRoutes = 0
+    let touchedChannels = 0
+    const matched = new Set()
+    for (const [id, route] of Object.entries(routes)) {
+      const chainKeys = (route.chain ?? []).map(entry => (typeof entry === 'string' ? entry : entry.raw))
+      const hits = chainKeys.filter(key => wanted.has(key))
+      if (hits.length === 0) continue
+      const disabled = new Set(Array.isArray(route.disabled) ? route.disabled : [])
+      let added = 0
+      for (const key of hits) {
+        matched.add(key)
+        if (disabled.has(key)) continue
+        disabled.add(key)
+        added += 1
+      }
+      if (added === 0) continue
+      routes[id] = { ...route, disabled: [...disabled] }
+      touchedRoutes += 1
+      touchedChannels += added
+    }
+    // A channel that is not in any chain still has to obey the switch. Without
+    // this the button silently did nothing for discovered-only models, which is
+    // exactly the population a probe reports as dead most often.
+    const orphan = [...wanted].filter(key => !matched.has(key))
+    const off = new Set(this.options.disabledChannels ?? [])
+    let addedGlobal = 0
+    for (const key of orphan) {
+      if (off.has(key)) continue
+      off.add(key)
+      addedGlobal += 1
+    }
+    if (addedGlobal > 0) this.options.disabledChannels = [...off]
+    if (touchedChannels > 0 || addedGlobal > 0) {
+      this.options.routes = routes
+      this.persistRoutes(routes)
+      this.invalidate()
+    }
+    return { routes: touchedRoutes, channels: touchedChannels, global: addedGlobal }
+  }
+
+  /**
+   * Delete these channels from every route's chain.
+   *
+   * The destructive half of cleanup — the one behind 一键清理失效. A route left
+   * with an empty chain is removed outright rather than kept as a model that can
+   * never answer.
+   *
+   * @param {Iterable<string>} keys - `provider/model` keys.
+   * @returns {{routes: number, channels: number, dropped: string[]}}
+   */
+  removeChannels(keys) {
+    const wanted = new Set(keys)
+    if (wanted.size === 0) return { routes: 0, channels: 0, dropped: [] }
+    const routes = this.options.routes
+    let touchedRoutes = 0
+    let touchedChannels = 0
+    const dropped = []
+    const matched = new Set()
+    for (const [id, route] of Object.entries(routes)) {
+      const chainKeys = (route.chain ?? []).map(entry => (typeof entry === 'string' ? entry : entry.raw))
+      const keep = chainKeys.filter(key => !wanted.has(key))
+      const removed = chainKeys.length - keep.length
+      if (removed === 0) continue
+      touchedChannels += removed
+      for (const key of chainKeys) {
+        if (!wanted.has(key)) continue
+        matched.add(key)
+        dropped.push(`${id}:${key}`)
+      }
+      if (keep.length === 0) {
+        delete routes[id]
+        touchedRoutes += 1
+        continue
+      }
+      const disabled = (Array.isArray(route.disabled) ? route.disabled : []).filter(key => !wanted.has(key))
+      const next = { ...route, chain: keep }
+      if (disabled.length > 0) next.disabled = disabled
+      else delete next.disabled
+      routes[id] = next
+      touchedRoutes += 1
+    }
+    // Deleting is the destructive half, so it has to reach the channels that
+    // are not in any chain either — otherwise a dead discovered model survives
+    // every cleanup and keeps showing up in the picker.
+    const orphan = [...wanted].filter(key => !matched.has(key))
+    const wasOff = new Set(this.options.disabledChannels ?? [])
+    const gone = new Set(this.options.hiddenChannels ?? [])
+    let addedGlobal = 0
+    for (const key of orphan) {
+      wasOff.delete(key)
+      if (gone.has(key)) continue
+      gone.add(key)
+      addedGlobal += 1
+    }
+    if (addedGlobal > 0 || orphan.length > 0) {
+      this.options.hiddenChannels = [...gone]
+      this.options.disabledChannels = [...wasOff]
+    }
+    if (touchedChannels > 0 || touchedRoutes > 0 || addedGlobal > 0) {
+      this.options.routes = routes
+      this.persistRoutes(routes)
+      this.invalidate()
+    }
+    return { routes: touchedRoutes, channels: touchedChannels, dropped, global: addedGlobal }
+  }
+
   /** Freeze one channel out until the harness restarts. */
   snapshot() {
     const now = Date.now()
@@ -634,6 +978,7 @@ export class RouteStore {
       faults: Object.entries(this.state.faults)
         .map(([key, value]) => ({ key, ...value, coolingMs: Math.max(0, value.until - now) }))
         .sort((a, b) => b.coolingMs - a.coolingMs),
+      health: { ...this.state.health },
     }
   }
 }
@@ -680,8 +1025,53 @@ function normalizeChannelPolicy(input, chainKeys) {
   return Object.keys(policy).length > 0 ? { channelPolicy: policy } : {}
 }
 
-function normalizeRoutes(input) {
-  const out = {}
+/**
+ * Clamp the scheduled-probe settings.
+ *
+ * Every field is independently defaulted, so a hand-edited routes.json with only
+ * `{ "autoProbe": { "intervalMs": 600000 } }` keeps the shipped defaults for
+ * everything else instead of silently turning the sweep off.
+ *
+ * @param {object|undefined} input - raw `autoProbe` from routes.json.
+ * @returns {{enabled: boolean, intervalMs: number, autoDisable: boolean, concurrency: number, timeoutMs: number}}
+ */
+/**
+ * Trim, drop blanks and dedupe a list of `provider/model` keys.
+ *
+ * These lists live in routes.json and are edited by hand as often as by the
+ * panel, so a stray space or a repeated key must not become a channel that is
+ * half-switched-off.
+ *
+ * @param {unknown} input
+ * @returns {string[]}
+ */
+function normalizeKeyList(input) {
+  if (!Array.isArray(input)) return []
+  return input
+    .filter(entry => typeof entry === 'string' && entry.trim() !== '')
+    .map(entry => entry.trim())
+    .filter((entry, index, all) => all.indexOf(entry) === index)
+}
+
+function normalizeAutoProbe(input) {
+  const base = DEFAULT_OPTIONS.autoProbe
+  const raw = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+  return {
+    enabled: raw.enabled !== false,
+    // A floor, not a preference: a 5ms interval would hammer every provider in
+    // the table. One minute is the fastest cadence that is still polite.
+    intervalMs: Number.isFinite(raw.intervalMs) ? Math.max(60000, Math.floor(raw.intervalMs)) : base.intervalMs,
+    autoDisable: raw.autoDisable !== false,
+    concurrency: Number.isFinite(raw.concurrency)
+      ? Math.min(8, Math.max(1, Math.floor(raw.concurrency)))
+      : base.concurrency,
+    timeoutMs: Number.isFinite(raw.timeoutMs)
+      ? Math.min(120000, Math.max(5000, Math.floor(raw.timeoutMs)))
+      : base.timeoutMs,
+  }
+}
+
+function normalizeRoutes(input) {  const out = {}
   for (const [id, route] of Object.entries(input ?? {})) {
     if (!route || typeof route !== 'object') continue
     const chain = Array.isArray(route.chain) ? route.chain.map(parseCandidate).filter(Boolean) : []

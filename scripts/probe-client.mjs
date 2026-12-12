@@ -288,6 +288,56 @@ const selects = collect(mergeTree, 'mr-input');
 assert.ok(selects.length >= 1, 'merge dialog offers a target select');
 ok.push('MergeDialog: lists only the other file-backed route as a target');
 
+/* ---------- CSS contract: every token the sheet reads is a token it declares ----------
+ * The modal is portaled to body, so it is no longer a descendant of .mr-panel. A token
+ * that only exists on .mr-panel is therefore *missing* at the modal: the card loses its
+ * background and its text colour, which reads as "the whole thing went transparent".
+ * Both halves are checked here — no dangling var(), and the token block lands on .mr-scrim.
+ */
+const declaredTokens = new Set(
+  [...source.matchAll(/'(--mr-[a-z0-9-]+):/g)].map((hit) => hit[1]),
+);
+const usedTokens = new Set(
+  [...source.matchAll(/var\((--mr-[a-z0-9-]+)/g)].map((hit) => hit[1]),
+);
+const dangling = [...usedTokens].filter((name) => !declaredTokens.has(name));
+assert.deepEqual(dangling, [], 'every var(--mr-*) is declared somewhere in the sheet');
+
+const tokenBlockSelectors = [...source.matchAll(/'(\.mr-[a-z,.-]+)\{',\s*\n\s*'--mr-accent:/g)]
+  .map((hit) => hit[1]);
+assert.ok(
+  tokenBlockSelectors.includes('.mr-panel,.mr-scrim'),
+  'the token block is declared on .mr-scrim too, so the portaled modal keeps its colours',
+);
+ok.push('CSS: ' + usedTokens.size + ' tokens declared, none dangling, block covers .mr-scrim');
+
+assert.ok(source.includes('createPortal'), 'the modal is portaled out of the host stacking context');
+assert.ok(source.includes('z-index:1300'), 'the scrim sits above host dialogs');
+ok.push('Modal: portals to body at z-index 1300 with a pointerdown guard');
+
+/* ---------- panel surface: fold, bulk probe, one-click repair ---------- */
+for (const endpoint of ['/api/collapse', '/api/health', '/api/probe', '/api/chain/sort']) {
+  assert.ok(source.includes("'" + endpoint + "'"), `the panel must call ${endpoint}`);
+}
+assert.ok(source.includes('onSortChain'), 'a per-route sort control exists');
+assert.ok(source.includes('重置探测记录'), 'the health board can be cleared from the panel');
+assert.ok(source.includes('onCollapseAll'), 'a fold-all control exists');
+assert.ok(source.includes('onProbeAll'), 'a probe-all control exists');
+assert.ok(source.includes('一键清理失效'), 'the one-click repair button is labelled');
+assert.ok(/\.mr-chev\{\}/.test(source) === false && source.includes('.mr-chev{'), 'the fold chevron has a style');
+assert.ok(source.includes('.mr-folded'), 'a folded card has its own class');
+ok.push('Panel: fold / probe-all / clean-invalid wired to the new endpoints');
+
+const dashboardSource = readFileSync(new URL('../src/dashboard.mjs', import.meta.url), 'utf8');
+for (const endpoint of ["'/api/collapse'", "'/api/health'", "'/api/chain/sort'", 'applyRouteCollapse', 'applyChainSort', 'probeAllChannels']) {
+  assert.ok(dashboardSource.includes(endpoint), `the server side must implement ${endpoint}`);
+}
+assert.ok(
+  dashboardSource.includes('collapsedRoutes'),
+  'the fold lives in options, not in a per-route flag',
+);
+ok.push('Server: collapse + health endpoints exist behind the same loopback gate');
+
 console.log('\n  probe-client: ' + ok.length + ' checks passed\n');
 for (const line of ok) console.log('  ✓ ' + line);
 console.log('');

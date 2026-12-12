@@ -58,6 +58,7 @@ const WRITABLE_OPTIONS = [
   'maxCooldownMs',
   'providerPriority',
   'denyProviders',
+  'autoProbe',
 ]
 
 /* --------------------------------------------------------------- plumbing */
@@ -144,6 +145,11 @@ function readJsonBody(req, limit = 512 * 1024) {
  */
 function routeRows(status) {
   const faults = new Map((status.state?.faults ?? []).map(entry => [entry.key, entry]))
+  const health = status.state?.health ?? {}
+  const collapsed = new Set(status.state?.options?.collapsedRoutes ?? [])
+  // A key switched off by 一键清理失效 has no route flag to carry it, so the row
+  // has to consult the global list or the channel would look live again.
+  const globalOff = new Set(status.state?.options?.disabledChannels ?? [])
   return (status.routes ?? []).map(route => {
     const cooling = new Map((route.cooling ?? []).map(entry => [entry.key, entry]))
     const live = new Map((route.live ?? []).map(entry => [entry.key, entry]))
@@ -154,6 +160,7 @@ function routeRows(status) {
       name: route.name,
       source: route.source,
       hidden: route.hidden === true,
+      collapsed: collapsed.has(route.model),
       ladder: route.ladders ?? { mode: 'union', published: [], default: undefined },
       publish: Array.isArray(route.publish) ? route.publish : null,
       channelPolicy: route.channelPolicy ?? {},
@@ -164,6 +171,7 @@ function routeRows(status) {
         const key = parsed === undefined ? raw : candidateKey(parsed)
         const cooldown = cooling.get(key)
         const info = live.get(key)
+        const probe = health[key]
         // `candidates()` drops cooling channels from `live`, so a chain entry
         // that is merely resting must not read as "does not exist".
         return {
@@ -172,9 +180,20 @@ function routeRows(status) {
           model: parsed?.model ?? '',
           order: index,
           live: cooldown === undefined,
-          disabled: disabledKeys.has(key),
+          disabled: disabledKeys.has(key) || globalOff.has(key),
           preferred: key === lastGood,
           efforts: info?.efforts ?? [],
+          // Last probe: `null` means nobody has asked this channel yet, which
+          // the panel prints differently from "asked and failed".
+          probe: probe === undefined ? null : {
+            ok: probe.ok === true,
+            permanent: probe.permanent === true,
+            at: probe.at,
+            ms: probe.ms,
+            fails: probe.fails,
+            code: probe.code,
+            message: probe.message,
+          },
           fault: cooldown === undefined
             ? (faults.get(key) === undefined ? null : { code: faults.get(key).code, count: faults.get(key).count })
             : { code: cooldown.code, retryInMs: cooldown.retryInMs, count: faults.get(key)?.count },
@@ -209,10 +228,17 @@ function stateOf({ store, adapter }) {
       denyProviders: store.options.denyProviders,
       picker: store.options.picker === undefined ? null : store.options.picker,
       visibleModels: store.options.visibleModels ?? null,
+      autoProbe: store.options.autoProbe,
+      collapsedRoutes: store.options.collapsedRoutes ?? [],
+      disabledChannels: store.options.disabledChannels ?? [],
+      hiddenChannels: store.options.hiddenChannels ?? [],
     },
     files: status.state?.files,
     routes: routeRows(status),
     faults: status.state?.faults ?? [],
+    sweep: status.sweep ?? { running: false, total: 0, done: 0 },
+    // One flat list so the panel can draw "失效 N" without walking every route.
+    health: Object.entries(status.state?.health ?? {}).map(([key, value]) => ({ key, ...value })),
   }))
 }
 
@@ -226,6 +252,56 @@ function stateOf({ store, adapter }) {
  * cannot be applied twice or half-applied. Unknown entries are dropped, so a
  * stale panel cannot resurrect a channel the table no longer has.
  */
+/**
+ * Put a chain in the order the probes suggest.
+ *
+ * Free groups are built by pasting twenty channels in, and the order they were
+ * pasted in has nothing to do with which one answers. This sorts by the recorded
+ * health: channels that answered come first, fastest first; channels with no
+ * verdict come next (they are untested, not broken); channels that failed go
+ * last, most-recently-failed last. A channel that is switched off stays where it
+ * belongs by health — being off is already visible in the row.
+ *
+ * @returns {{ok: boolean, id?: string, chain?: string[], moved?: number, code?: string, message?: string}}
+ */
+function applyChainSort(store, body) {
+  const id = typeof body?.id === 'string' ? body.id.trim() : ''
+  if (id === '') return { ok: false, code: 'BAD_REQUEST', message: 'id is required' }
+  const route = store.options.routes[id]
+  if (route === undefined) return { ok: false, code: 'NOT_FOUND', message: `route "${id}" is not in routes.json` }
+  const chain = Array.isArray(route.chain) ? route.chain : []
+  const health = store.snapshot().health ?? {}
+  const rank = (key) => {
+    const record = health[key]
+    if (record === undefined) return [1, 0]
+    if (record.ok === true) return [0, record.ms ?? 0]
+    return [2, -(record.at ?? 0)]
+  }
+  const ordered = chain
+    .map((key, index) => ({ key, index, rank: rank(key) }))
+    .sort((left, right) => {
+      const [leftBand, leftValue] = left.rank
+      const [rightBand, rightValue] = right.rank
+      if (leftBand !== rightBand) return leftBand - rightBand
+      if (leftValue !== rightValue) return leftValue - rightValue
+      return left.index - right.index
+    })
+    .map(entry => entry.key)
+  const moved = ordered.filter((key, index) => key !== chain[index]).length
+  if (moved === 0) return { ok: true, id, chain: ordered, moved: 0 }
+  const routes = store.options.routes
+  const disabled = Array.isArray(route.disabled) ? route.disabled : []
+  const { disabled: _stale, ...rest } = route
+  routes[id] = disabled.length > 0 ? { ...rest, chain: ordered, disabled } : { ...rest, chain: ordered }
+  store.options.routes = routes
+  // Sorting rewrites the priority, and priority is the whole meaning of a
+  // chain. Keep a dated copy so the button is safe to press once.
+  if (body?.backup !== false) store.backupRoutes?.('sort')
+  store.persistRoutes(routes)
+  store.invalidate()
+  return { ok: true, id, chain: ordered, moved }
+}
+
 function applyChainOrder(store, body) {
   const id = typeof body?.id === 'string' ? body.id.trim() : ''
   const chain = Array.isArray(body?.chain) ? body.chain : undefined
@@ -393,6 +469,47 @@ function applyChannelPolicy(store, body) {
  * still will not appear if the curated list excludes it. The panel says so
  * instead of letting the checkbox look broken.
  */
+/**
+ * Fold or unfold route cards in the panel.
+ *
+ * The fold is a panel opinion, not a routing fact, so it lives in
+ * `options.collapsedRoutes` and never touches `routes.json`. That matters for
+ * discovered routes: they have no entry there, and folding twenty of them must
+ * not materialise twenty routes.
+ *
+ * `all: true` folds (or unfolds) every route the panel can currently see, which
+ * is the only way to fold a hundred cards by hand-free clicks.
+ *
+ * @param {object} store
+ * @param {{id?: string, collapsed?: boolean, all?: boolean}} body
+ */
+function applyRouteCollapse(store, body) {
+  const collapsed = body?.collapsed !== false
+  const current = new Set(store.options.collapsedRoutes ?? [])
+  if (body?.all === true) {
+    const ids = (store.routesCache?.value === undefined
+      ? []
+      : [...store.routesCache.value.keys()])
+    if (collapsed) {
+      for (const id of ids) current.add(id)
+    } else {
+      current.clear()
+    }
+    store.options.collapsedRoutes = [...current]
+    store.persistRoutes(store.options.routes)
+    store.invalidate()
+    return { ok: true, all: true, collapsed, count: current.size }
+  }
+  const id = typeof body?.id === 'string' ? body.id.trim() : ''
+  if (id === '') return { ok: false, code: 'BAD_REQUEST', message: 'id is required' }
+  if (collapsed) current.add(id)
+  else current.delete(id)
+  store.options.collapsedRoutes = [...current]
+  store.persistRoutes(store.options.routes)
+  store.invalidate()
+  return { ok: true, id, collapsed, count: current.size }
+}
+
 function applyRouteVisibility(store, body) {
   const id = typeof body?.id === 'string' ? body.id.trim() : ''
   const hidden = body?.hidden === true
@@ -494,7 +611,10 @@ async function applyRouteChannel(store, body) {
   } else if (action === 'disable') {
     if (at === -1) return { ok: false, code: 'NOT_FOUND', message: `${key} is not in route "${id}"` }
     if (disabled.indexOf(key) === -1) disabled.push(key)
-  } else {
+  } else if (action === 'enable') {
+    // Lift the global switches too: a key deleted by 一键清理失效 must not look
+    // enabled here while `table()` keeps dropping it.
+    store.enableChannel(key)
     const off = disabled.indexOf(key)
     if (off !== -1) disabled.splice(off, 1)
   }
@@ -729,6 +849,23 @@ function applyOptions(store, body) {
       changed[key] = value
       continue
     }
+    if (key === 'autoProbe') {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+        rejected.push(key)
+        continue
+      }
+      const next = { ...store.options.autoProbe }
+      if (typeof value.enabled === 'boolean') next.enabled = value.enabled
+      if (typeof value.autoDisable === 'boolean') next.autoDisable = value.autoDisable
+      if (Number.isFinite(value.intervalMs) && value.intervalMs >= 0) next.intervalMs = Math.floor(value.intervalMs)
+      if (Number.isFinite(value.concurrency)) next.concurrency = value.concurrency
+      if (Number.isFinite(value.timeoutMs)) next.timeoutMs = value.timeoutMs
+      // Round-trip through the store's own clamp so the panel cannot write a
+      // 1ms interval or a 9-way burst even if it asks for one.
+      store.options.autoProbe = store.normalizeOptions({ ...store.options, autoProbe: next }).autoProbe
+      changed.autoProbe = store.options.autoProbe
+      continue
+    }
     if (key === 'providerPriority' || key === 'denyProviders') {
       if (!Array.isArray(value)) {
         rejected.push(key)
@@ -787,6 +924,19 @@ async function handleRequest(relPath, req, res, services) {
     })
   }
 
+  // A copy of routes.json as a download: the migration path without a terminal.
+  // Read-only, same sensitivity as `/api/state`, so it sits with the GET group.
+  if (path === '/api/export') {
+    if (method !== 'GET') return fail(res, 405, 'METHOD_NOT_ALLOWED', 'GET only')
+    const body = JSON.stringify({ ...services.store.options }, null, 2)
+    res.statusCode = 200
+    res.setHeader?.('content-type', 'application/json; charset=utf-8')
+    res.setHeader?.('content-disposition', 'attachment; filename="routes.json"')
+    res.setHeader?.('cache-control', 'no-store')
+    res.end?.(body)
+    return true
+  }
+
   // Every remaining endpoint writes. Loopback only.
   if (path.startsWith('/api/')) {
     if (!isLoopback(req)) {
@@ -800,6 +950,30 @@ async function handleRequest(relPath, req, res, services) {
       return fail(res, 400, 'BAD_BODY', error.message)
     }
     const { store } = services
+    if (path === '/api/chain/sort') {
+      // `id` names one route; no id sorts every file-backed route at once, which
+      // is what the hero button does after a sweep.
+      if (typeof body?.id === 'string' && body.id.trim() !== '') {
+        const result = applyChainSort(store, body)
+        if (result.ok !== true) return fail(res, 400, result.code, result.message)
+        return sendJson(res, 200, { ...result, state: await stateOf(services) })
+      }
+      const moved = []
+      // One copy for the whole operation, not one per route.
+      store.backupRoutes?.('sort')
+      for (const id of Object.keys(store.options.routes ?? {})) {
+        const result = applyChainSort(store, { id, backup: false })
+        if (result.ok === true && result.moved > 0) moved.push({ id, moved: result.moved })
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        all: true,
+        routes: moved.length,
+        moved: moved.reduce((sum, entry) => sum + entry.moved, 0),
+        detail: moved,
+        state: await stateOf(services),
+      })
+    }
     if (path === '/api/chain') {
       const result = applyChainOrder(store, body)
       if (result.ok !== true) return fail(res, 400, result.code, result.message)
@@ -835,6 +1009,11 @@ async function handleRequest(relPath, req, res, services) {
       if (result.ok !== true) return fail(res, 400, result.code, result.message)
       return sendJson(res, 200, { ...result, state: await stateOf(services) })
     }
+    if (path === '/api/collapse') {
+      const result = applyRouteCollapse(store, body)
+      if (result.ok !== true) return fail(res, 400, result.code, result.message)
+      return sendJson(res, 200, { ...result, state: await stateOf(services) })
+    }
     if (path === '/api/visibility') {
       const result = applyRouteVisibility(store, body)
       if (result.ok !== true) return fail(res, 400, result.code, result.message)
@@ -856,9 +1035,75 @@ async function handleRequest(relPath, req, res, services) {
       for (const key of keys) if (store.clearFault(key)) cleared += 1
       return sendJson(res, 200, { ok: true, cleared, state: await stateOf(services) })
     }
+    if (path === '/api/health') {
+      // Bulk health action. `keys` is optional: without it the target set is
+      // every channel the last probe marked as permanently gone, which is what
+      // the panel's "一键清理失效" button sends.
+      const action = typeof body?.action === 'string' ? body.action.trim() : ''
+      const health = store.snapshot().health ?? {}
+      const dead = Object.entries(health)
+        .filter(([, record]) => record.permanent === true)
+        .map(([key]) => key)
+      const requested = Array.isArray(body?.keys)
+        ? body.keys.filter(entry => typeof entry === 'string' && entry.trim() !== '').map(entry => entry.trim())
+        : []
+      const keys = requested.length > 0 ? [...new Set(requested)] : dead
+      if (action === 'disable' || action === 'clean') {
+        if (keys.length === 0) {
+          return sendJson(res, 200, { ok: true, action, keys, changed: 0, state: await stateOf(services) })
+        }
+        const result = action === 'disable' ? store.disableChannels(keys) : store.removeChannels(keys)
+        services.logger?.info?.(`model-ladder: ${action} ${keys.length} invalid channel(s) (${result.channels})`)
+        return sendJson(res, 200, { ok: true, action, keys, ...result, state: await stateOf(services) })
+      }
+      if (action === 'reset') {
+        // Start the board over: a sweep interrupted by a reload leaves verdicts
+        // that describe the host, not the channels.
+        const dropped = store.clearHealth()
+        return sendJson(res, 200, { ok: true, action, keys: [], changed: 0, dropped, state: await stateOf(services) })
+      }
+      if (action === 'recheck') {
+        if (typeof services.adapter.probeChannel !== 'function') {
+          return fail(res, 501, 'UNSUPPORTED', 'this build cannot probe channels')
+        }
+        if (keys.length === 0) {
+          return sendJson(res, 200, { ok: true, action, keys, results: [], state: await stateOf(services) })
+        }
+        const results = []
+        // Sequential on purpose: "recheck the dead ones" is a small set and each
+        // row updates the panel as it lands.
+        for (const key of keys) {
+          const parsed = parseCandidate(key)
+          if (parsed === undefined) continue
+          results.push(await services.adapter.probeChannel(parsed.provider, parsed.model))
+        }
+        return sendJson(res, 200, { ok: true, action, keys, results, state: await stateOf(services) })
+      }
+      return fail(res, 400, 'BAD_REQUEST', `unknown health action "${action}"`)
+    }
     if (path === '/api/probe') {
       // The startup probe drives one real request through the table. It is a
       // write because it spends quota and moves cooldown state.
+      // `all: true` probes every channel directly (bypassing routing, so a dead
+      // head cannot mask the rest of the chain).
+      if (body?.all === true && typeof services.adapter.probeAllChannels === 'function') {
+        // `scheduled: true` applies `autoDisable` — the panel uses it for the
+        // "run the scheduled check now" path; a plain 探测全部 never mutates a
+        // chain behind the user's back.
+        const report = await services.adapter.probeAllChannels({
+          scheduled: body?.scheduled === true,
+          staleMs: 0,
+          ...(Number.isFinite(body?.concurrency) ? { concurrency: body.concurrency } : {}),
+        })
+        return sendJson(res, 200, { ok: true, report, state: await stateOf(services) })
+      }
+      if (typeof body?.channel === 'string' && body.channel.trim() !== ''
+        && typeof services.adapter.probeChannel === 'function') {
+        const parsed = parseCandidate(body.channel.trim())
+        if (parsed === undefined) return fail(res, 400, 'BAD_REQUEST', `cannot parse channel "${body.channel}"`)
+        const result = await services.adapter.probeChannel(parsed.provider, parsed.model)
+        return sendJson(res, 200, { ok: true, result, state: await stateOf(services) })
+      }
       if (typeof services.adapter.selfCheck !== 'function') {
         return fail(res, 501, 'UNSUPPORTED', 'this build has no self-check')
       }
@@ -978,6 +1223,9 @@ export const DASHBOARD_HTML = `<!doctype html>
 --mr-surface:var(--dsw-alias-bg-layer-1,rgba(127,127,127,.05));
 --mr-surface2:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.09));
 --mr-solid:var(--dsw-alias-bg-layer-3,#fbfbfc);
+--mr-bg1:var(--dsw-alias-bg-layer-3,#fbfbfc);
+--mr-bg2:var(--dsw-alias-bg-layer-2,#f4f5f7);
+--mr-accent-soft:var(--dsw-alias-brand-primary-soft,rgba(37,99,235,.12));
 --mr-hover:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1));
 --mr-danger-hover:var(--dsw-alias-interactive-bg-hover-danger,rgba(185,28,28,.08));
 --mr-on-accent:var(--dsw-alias-label-on-accent,#fff);
@@ -998,6 +1246,9 @@ color-scheme:light dark}
 --mr-surface:var(--dsw-alias-bg-layer-1,rgba(255,255,255,.04));
 --mr-surface2:var(--dsw-alias-bg-layer-2,rgba(255,255,255,.08));
 --mr-solid:var(--dsw-alias-bg-layer-3,#1b1e22);
+--mr-bg1:var(--dsw-alias-bg-layer-3,#1b1e22);
+--mr-bg2:var(--dsw-alias-bg-layer-2,#22262c);
+--mr-accent-soft:var(--dsw-alias-brand-primary-soft,rgba(96,165,250,.16));
 --mr-hover:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.08));
 --mr-danger-hover:var(--dsw-alias-interactive-bg-hover-danger,rgba(248,113,113,.12));
 --mr-e1:0 1px 2px rgba(0,0,0,.45);
@@ -1076,6 +1327,13 @@ html::-webkit-scrollbar-thumb:hover{background:var(--dsw-alias-scrollbar-hover-l
 .mr-route{display:flex;flex-direction:column;gap:8px;padding:12px 13px 13px;border-radius:var(--mr-radius-lg);border:1px solid var(--mr-line);background:var(--mr-surface);box-shadow:var(--mr-e1);container-type:inline-size;transition:border-color .16s ease,box-shadow .16s ease}
 .mr-route:hover{border-color:var(--mr-line2);box-shadow:var(--mr-e2)}
 .mr-rhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mr-chev{flex:none;width:18px;height:18px;padding:0;display:grid;place-items:center;
+font-size:10px;line-height:1;color:var(--mr-fg2);background:var(--mr-bg2);
+border:1px solid var(--mr-line);border-radius:5px;cursor:pointer}
+.mr-chev:hover{color:var(--mr-accent);border-color:var(--mr-line3)}
+.mr-chev:focus-visible{outline:2px solid var(--mr-accent);outline-offset:1px}
+.mr-folded{gap:6px}
+.mr-stat-bad b,.mr-stat-bad span{color:var(--mr-bad)}
 .mr-id{font-family:var(--mr-mono);font-size:13px;font-weight:650;letter-spacing:.01em;min-width:0;overflow-wrap:anywhere}
 .mr-ractions{display:flex;align-items:center;gap:4px;margin-left:auto;flex:none}
 .mr-rmeta{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap}
@@ -1204,9 +1462,13 @@ main.mr-page{padding:12px 12px 56px}
     <div class="mr-stat"><b id="sRoutes">—</b><span>路由数</span></div>
     <div class="mr-stat"><b id="sLive">—</b><span>可用通道</span></div>
     <div class="mr-stat"><b id="sCool">—</b><span>冷却数</span></div>
+    <div class="mr-stat" id="sBadWrap"><b id="sBad">—</b><span>失效</span></div>
   </div>
   <div class="mr-hero-actions">
     <button class="mr-btn mr-btn-primary" id="newRoute">新建路由</button>
+    <button class="mr-btn" id="probeAll">探测全部</button>
+    <button class="mr-btn mr-btn-ghost" id="cleanBad">一键清理失效</button>
+    <button class="mr-btn mr-btn-ghost" id="resetHealth" title="清空所有探测记录，下一次从零开始">重置探测记录</button>
     <button class="mr-btn" id="refresh">刷新</button>
     <button class="mr-btn mr-btn-ghost" id="clear">清空全部冷却</button>
   </div>
@@ -1708,6 +1970,13 @@ main.mr-page{padding:12px 12px 56px}
     document.getElementById('sRoutes').textContent = String(routes.length);
     document.getElementById('sLive').textContent = live + '/' + total;
     document.getElementById('sCool').textContent = String(cooling);
+    var invalid = 0;
+    var health = state.health || [];
+    for (var h = 0; h < health.length; h += 1) if (health[h].permanent === true) invalid += 1;
+    document.getElementById('sBad').textContent = String(invalid);
+    document.getElementById('sBadWrap').className = invalid > 0 ? 'mr-stat mr-stat-bad' : 'mr-stat';
+    document.getElementById('cleanBad').disabled = invalid === 0;
+    document.getElementById('cleanBad').textContent = invalid > 0 ? '一键清理失效 ' + invalid : '一键清理失效';
     document.getElementById('sub').textContent = '对外 provider ' + (state.provider || '?') +
       (state.files && state.files.routes ? ' · ' + state.files.routes : '');
   }
@@ -2349,6 +2618,14 @@ main.mr-page{padding:12px 12px 56px}
     else if (off > 0) { tone = 'warn'; label = off + ' 条禁用'; }
 
     var head = el('div', 'mr-rhead');
+    var chev = el('button', 'mr-chev', route.collapsed === true ? '▸' : '▾');
+    chev.title = route.collapsed === true ? '展开这条路由的通道' : '折叠这条路由的通道';
+    chev.onclick = function () {
+      post('/api/collapse', { id: route.id, collapsed: route.collapsed !== true })
+        .then(function (data) { state = data.state; render(); })
+        .catch(function (err) { msg('保存失败：' + err.message, true); });
+    };
+    head.appendChild(chev);
     head.appendChild(el('span', 'mr-id', route.id));
     head.appendChild(pill(tone, label));
     if (route.hidden) head.appendChild(pill('muted', 'picker 里隐藏'));
@@ -2411,6 +2688,12 @@ main.mr-page{padding:12px 12px 56px}
     if (route.ladder && route.ladder['default']) meta.appendChild(pill('muted', '默认档 ' + route.ladder['default'], true));
     box.appendChild(meta);
 
+    if (route.collapsed === true) {
+      box.className = 'mr-route mr-folded';
+      box.appendChild(el('div', 'mr-foot', channels.length + ' 条通道 · 首 ' + (keys[0] || '空')));
+      return box;
+    }
+
     var list = el('ul', 'mr-chain');
     for (var n = 0; n < channels.length; n += 1) list.appendChild(chainRow(route, channels[n], n, keys));
     box.appendChild(list);
@@ -2447,6 +2730,43 @@ main.mr-page{padding:12px 12px 56px}
   document.getElementById('mark').appendChild(icon('ladder', 18));
   document.getElementById('refresh').onclick = load;
   wireForm();
+  document.getElementById('probeAll').onclick = function () {
+    var button = this;
+    button.disabled = true;
+    button.textContent = '探测中…';
+    msg('开始探测全部通道，进度显示在顶栏…');
+    post('/api/probe', { all: true })
+      .then(function (data) {
+        state = data.state;
+        render();
+        var report = data.report || {};
+        msg('探测完成：' + report.probed + ' 条，可用 ' + report.ok + '，失效 ' + report.dead
+          + (report.autoDisabled > 0 ? '，已自动禁用 ' + report.autoDisabled : ''));
+      })
+      .catch(function (err) { msg('探测失败：' + err.message, true); })
+      .then(function () { button.disabled = false; button.textContent = '探测全部'; });
+  };
+
+  document.getElementById('cleanBad').onclick = function () {
+    post('/api/health', { action: 'disable' })
+      .then(function (data) {
+        state = data.state;
+        render();
+        msg('已禁用 ' + (data.channels === undefined ? 0 : data.channels) + ' 条失效通道');
+      })
+      .catch(function (err) { msg('操作失败：' + err.message, true); });
+  };
+
+  document.getElementById('resetHealth').onclick = function () {
+    post('/api/health', { action: 'reset' })
+      .then(function (data) {
+        state = data.state;
+        render();
+        msg('已清空 ' + (data.dropped === undefined ? 0 : data.dropped) + ' 条探测记录');
+      })
+      .catch(function (err) { msg('操作失败：' + err.message, true); });
+  };
+
   document.getElementById('clear').onclick = function () {
     post('/api/cooldown/clear-all', {})
       .then(function (data) { state = data.state; render(); msg('清除了 ' + data.cleared + ' 条冷却'); })
