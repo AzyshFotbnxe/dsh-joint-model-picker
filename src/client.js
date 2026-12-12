@@ -1530,11 +1530,15 @@ window.__ModuleLoader__.load({
         }).catch(function () {})
       }
       /** A whole routes.json dropped on the panel: validated server-side, then adopted. */
-      var onPickFile = function (event) {
-        var file = event.target.files && event.target.files[0]
-        event.target.value = ''
-        if (!file) return
-        file.text().then(function (text) {
+      /**
+       * One file in, one whole routes.json out.
+       *
+       * Shared by the picker and by drag-and-drop: the file dialog is a browser
+       * affordance the host can swallow, so the panel keeps a second way in.
+       */
+      var importFile = function (file) {
+        if (!file) return undefined
+        return file.text().then(function (text) {
           var payload
           try {
             payload = JSON.parse(text)
@@ -1548,6 +1552,56 @@ window.__ModuleLoader__.load({
         }).catch(function (error) {
           say('读文件失败：' + error.message, true)
         })
+      }
+
+      var onPickFile = function (event) {
+        var file = event.target.files && event.target.files[0]
+        event.target.value = ''
+        return importFile(file)
+      }
+
+      /**
+       * Download without `window.open`.
+       *
+       * `window.open(url, '_blank')` is the obvious way to hand over a JSON
+       * file, and it is also the first thing an Electron shell denies: the click
+       * lands, the handler runs, and nothing appears — a silent no-op that reads
+       * as "导出 does not work". A Blob URL plus `a[download]` goes through
+       * Chromium's own download path and needs no new window.
+       */
+      var onExport = function () {
+        var stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
+        return api('/api/export').then(function (data) {
+          var text = JSON.stringify(data, null, 2)
+          var name = 'routes-' + stamp + '.json'
+          if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof Blob === 'undefined') {
+            say('这个环境不能下载文件，请直接打开 ' + API_BASE + '/api/export', true)
+            return
+          }
+          var url = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
+          var link = document.createElement('a')
+          link.href = url
+          link.download = name
+          link.rel = 'noopener'
+          link.style.display = 'none'
+          document.body.appendChild(link)
+          link.click()
+          setTimeout(function () {
+            try { URL.revokeObjectURL(url) } catch (error) { /* already gone */ }
+            if (link.parentNode) link.parentNode.removeChild(link)
+          }, 4000)
+          say('已导出 ' + name)
+        }).catch(function (error) {
+          say('导出失败：' + error.message, true)
+        })
+      }
+
+      /** Dropping a file on the panel is the same import, minus the dialog. */
+      var onDropFile = function (event) {
+        var files = event.dataTransfer && event.dataTransfer.files
+        if (!files || files.length === 0) return
+        event.preventDefault()
+        return importFile(files[0])
       }
 
       var onOptions = function (patch) {
@@ -1854,9 +1908,7 @@ window.__ModuleLoader__.load({
           h(Button, {
             variant: 'ghost',
             title: '下载一份 routes.json 备份',
-            onClick: function () {
-              if (typeof window !== 'undefined') window.open(API_BASE + '/api/export', '_blank')
-            },
+            onClick: onExport,
           }, '导出'),
           h(Button, {
             variant: 'ghost',
@@ -1865,14 +1917,26 @@ window.__ModuleLoader__.load({
           }, '快照'),
           h(Button, {
             variant: 'ghost',
-            title: '从一份 routes.json 恢复整张路由表（当前表会先自动备份）',
+            title: '从一份 routes.json 恢复整张路由表（当前表会先自动备份）；也可以把文件直接拖到面板上',
             onClick: function () { if (fileInput.current) fileInput.current.click() },
           }, '导入'),
+          /*
+           * `display: none` is the usual way to hide this, and in an embedded
+           * shell it is also the way a file dialog quietly never opens: some
+           * Chromium builds refuse to act on a click routed through a box that
+           * has no layout at all. One pixel, invisible, still laid out.
+           */
           h('input', {
             type: 'file',
             accept: '.json,application/json',
             ref: fileInput,
-            style: { display: 'none' },
+            style: {
+              position: 'absolute',
+              width: '1px',
+              height: '1px',
+              opacity: 0,
+              pointerEvents: 'none',
+            },
             onChange: onPickFile,
           })))
 
@@ -2176,7 +2240,22 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { className: S.panel + (density === 'compact' ? ' mr-compact' : '') },
-        h('div', { className: S.page },
+        h('div', {
+          className: S.page,
+          /*
+           * A second way in for the same import: dragging a file onto the panel
+           * goes through no dialog at all, so it still works where a file
+           * picker does not open.
+           */
+          onDragOver: function (event) {
+            if (!event.dataTransfer) return
+            var types = event.dataTransfer.types
+            if (types && Array.prototype.indexOf.call(types, 'Files') < 0) return
+            event.preventDefault()
+            event.dataTransfer.dropEffect = 'copy'
+          },
+          onDrop: onDropFile,
+        },
           hero,
           formOpen
             ? h(NewRouteForm, {
@@ -2445,14 +2524,16 @@ window.__ModuleLoader__.load({
       '.mr-report-t{display:inline-flex;align-items:center;gap:5px;color:var(--mr-fg3);font-size:12px;',
       '  font-weight:600;letter-spacing:.02em;white-space:nowrap}',
       '.mr-report-chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}',
-      '.mr-chip{appearance:none;border:1px solid var(--mr-line);border-radius:999px;background:transparent;',
+      // 问题筹码是 `.mr-chip` 的第二个用途，必须挂 `.mr-report` 前缀：
+      // 档位筹码也用它，两条无前缀规则会互相覆盖，最后一条赢。
+      '.mr-report .mr-chip{appearance:none;border:1px solid var(--mr-line);border-radius:999px;background:transparent;',
       '  color:var(--mr-fg);font:inherit;font-size:12px;line-height:1;padding:4px 9px;cursor:pointer;',
       '  display:inline-flex;align-items:baseline;gap:3px;max-width:100%;white-space:nowrap}',
-      '.mr-chip b{font-weight:650;font-variant-numeric:tabular-nums}',
-      '.mr-chip:hover{border-color:var(--mr-accent);color:var(--mr-accent)}',
-      '.mr-chip-on{border-color:var(--mr-accent);background:var(--mr-accent-soft);color:var(--mr-accent);font-weight:600}',
-      '.mr-chip-bad{border-color:rgba(185,28,28,.42);color:var(--mr-bad)}',
-      '.mr-chip-bad.mr-chip-on{background:rgba(185,28,28,.12);border-color:var(--mr-bad)}',
+      '.mr-report .mr-chip b{font-weight:650;font-variant-numeric:tabular-nums}',
+      '.mr-report .mr-chip:hover{border-color:var(--mr-accent);color:var(--mr-accent)}',
+      '.mr-report .mr-chip-on{border-color:var(--mr-accent);background:var(--mr-accent-soft);color:var(--mr-accent);font-weight:600}',
+      '.mr-report .mr-chip-bad{border-color:rgba(185,28,28,.42);color:var(--mr-bad)}',
+      '.mr-report .mr-chip-bad.mr-chip-on{background:rgba(185,28,28,.12);border-color:var(--mr-bad)}',
       '.mr-report-clear{appearance:none;border:0;background:transparent;color:var(--mr-fg3);font:inherit;margin-left:auto;',
       '  font-size:12px;padding:3px 4px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}',
       '.mr-report-clear:hover{color:var(--mr-accent)}',

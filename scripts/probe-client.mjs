@@ -404,6 +404,17 @@ assert.ok(mod.__internals.CSS.length > 20000, 'the shared sheet is the real one,
 assert.ok(dashboardSource.includes('const PAGE_CSS'), 'only a page shell is written next to the shared sheet');
 ok.push('Shared stylesheet: the status page inlines client.js __internals.CSS, and declares no tokens of its own');
 
+/* 导出/导入走浏览器自己的下载与拖放：window.open 与 display:none 的文件框
+   在嵌入宿主里会被静默吞掉，点了没反应，而没有任何错误可读。 */
+assert.ok(!source.includes("window.open(API_BASE"), 'export never opens the API URL in a new window');
+assert.ok(source.includes('createObjectURL'), 'export builds a Blob URL');
+assert.ok(source.includes("link.download = name"), 'the Blob is handed to a[download], a path the host cannot deny');
+assert.ok(source.includes('revokeObjectURL'), 'the Blob URL is released again');
+assert.ok(source.includes('onDropFile'), 'dropping a file on the panel is a second import route');
+assert.ok(!/type: 'file'[\s\S]{0,120}display: 'none'/.test(source), 'the file input is not display:none');
+assert.ok(flatCss.includes("'.mr-report .mr-chip{"), 'problem chips are scoped, so the effort chip rules cannot overwrite them');
+ok.push('Import/export: Blob download, visually-hidden picker, drag-and-drop fallback');
+
 console.log('\n  probe-client: ' + ok.length + ' checks passed\n');
 for (const line of ok) console.log('  ✓ ' + line);
 console.log('');

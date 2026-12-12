@@ -386,3 +386,11 @@ provider 只剩三组还不够：router 这一组底下仍是 93 个模型。再
 - `toolUpdate` / `systemPromptUpdate` / `inputModalities` / `context` 取自**优先级最高的那条存活通道**（chain 顺序第一个能解析出元数据的）。若你的通道之间这几项差异很大，把它们写进显式 route 或在 `providerPriority` 里排好序。
 - 档位并集可能比单条通道更宽：某些档位只是「传下去，通道自己识别」。这正是 `drop` 模式的语义。
 - `picker` 是**进程级补丁**（改 `llm` 实例上的方法），不是宿主支持的接口。宿主升级若改了 `catalog.ts` 的取数方式（例如改成读新的服务），选择器瘦身会静默失效——`last-start.json` 的 `picker.shows` 会等于 `discoveredFrom`，一眼能看出来。聚合路由不依赖这个补丁，失效也不会影响模型可用性。
+
+## 导出与导入走浏览器自己的路
+
+`window.open('…/api/export', '_blank')` 看着最直观，也是 Electron 壳**第一个拒掉**的动作：点击落到处理器、处理器也执行了，窗口就是不出现——没有报错，只有一个「点了没反应」的按钮。改成 `fetch` 取回 JSON，再用 `Blob` + `a[download]` 走 Chromium 自己的下载路径，不需要新窗口，壳也拦不住。
+
+导入那侧对称：`<input type=file style="display:none">` 在嵌入环境里可能不弹框，改成 1px、`opacity:0`（仍然有布局），并额外支持**把 json 文件直接拖到面板上**——这条路径完全不经过对话框。
+
+`probe-client` 为此加了契约：源码不许再出现 `window.open(API_BASE`、必须有 `createObjectURL`/`revokeObjectURL`、必须有 `onDropFile`、文件框不许是 `display:none`。
