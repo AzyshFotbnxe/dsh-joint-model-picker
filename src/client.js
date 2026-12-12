@@ -1028,6 +1028,74 @@ window.__ModuleLoader__.load({
         })))
     }
 
+    /**
+     * Row actions. Only two controls stay inline — the one you flip most
+     * (禁用/启用) and a menu — because five text buttons per channel is what
+     * pushed the row to three lines on a narrow panel.
+     */
+    function ChannelMenu(props) {
+      var ch = props.ch
+      var route = props.route
+      var [open, setOpen] = useState(false)
+      var box = useRef(null)
+
+      useEffect(function () {
+        if (open !== true) return undefined
+        var onDown = function (ev) {
+          if (box.current && box.current.contains(ev.target)) return
+          setOpen(false)
+        }
+        var onKey = function (ev) {
+          if (ev.key === 'Escape') setOpen(false)
+        }
+        document.addEventListener('pointerdown', onDown, true)
+        document.addEventListener('keydown', onKey)
+        return function () {
+          document.removeEventListener('pointerdown', onDown, true)
+          document.removeEventListener('keydown', onKey)
+        }
+      }, [open])
+
+      var item = function (label, title, run, disabled, danger) {
+        return h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'mr-mitem' + (danger === true ? ' mr-mitem-danger' : ''),
+          title: title,
+          disabled: disabled === true,
+          onClick: function () { setOpen(false); run() },
+        }, label)
+      }
+
+      return h('span', { className: S.chacts, ref: box },
+        ch.disabled
+          ? h(Button, {
+            mini: true, variant: 'ghost', title: '恢复这条通道参与分发',
+            onClick: function () { props.onChannel(route.id, 'enable', ch.key) },
+          }, '启用')
+          : h(Button, {
+            mini: true, variant: 'ghost', title: '跳过这条通道，链里保留位置',
+            onClick: function () { props.onChannel(route.id, 'disable', ch.key) },
+          }, '禁用'),
+        h('button', {
+          type: 'button',
+          className: 'mr-more' + (open === true ? ' mr-more-on' : ''),
+          title: '更多：档位、排序、删除',
+          'aria-haspopup': 'menu',
+          'aria-expanded': open === true ? 'true' : 'false',
+          onClick: function () { setOpen(!open) },
+        }, '⋯'),
+        open !== true ? null : h('span', { className: 'mr-menu', role: 'menu' },
+          item('档位设定', '给这条通道的对外档位起别名，或固定只用某一档', function () {
+            props.onEdit('policy', route.id, ch.key)
+          }),
+          item('上移', '与上一条交换位置', function () { props.onMove(-1) }, props.index === 0),
+          item('下移', '与下一条交换位置', function () { props.onMove(1) }, props.last === true),
+          item('从路由中删除', '只删这条链里的一格，通道本身还在', function () {
+            props.onChannel(route.id, 'remove', ch.key)
+          }, false, true)))
+    }
+
     function RouteCard(props) {
       var route = props.route
       var [dragKey, setDragKey] = useState(null)
@@ -1255,27 +1323,15 @@ window.__ModuleLoader__.load({
               }, '档位设定')
               : null),
           state,
-          h('span', { className: S.chacts },
-            h(Button, {
-              mini: true, variant: 'ghost',
-              title: '给这条通道的档位起别名，或固定用某一档',
-              onClick: function () { props.onEdit('policy', route.id, ch.key) },
-            }, '档位'),
-            h(Button, {
-              mini: true, variant: 'ghost', title: '上移一位', disabled: index === 0,
-              onClick: function () { move(index, -1) },
-            }, '↑'),
-            h(Button, {
-              mini: true, variant: 'ghost', title: '下移一位', disabled: index === keys.length - 1,
-              onClick: function () { move(index, 1) },
-            }, '↓'),
-            ch.disabled
-              ? h(Button, { mini: true, variant: 'ghost', onClick: function () { props.onChannel(route.id, 'enable', ch.key) } }, '启用')
-              : h(Button, { mini: true, variant: 'ghost', onClick: function () { props.onChannel(route.id, 'disable', ch.key) } }, '禁用'),
-            h(Button, {
-              mini: true, variant: 'ghost', danger: true, title: '从这条路由里删掉该通道',
-              onClick: function () { props.onChannel(route.id, 'remove', ch.key) },
-            }, '删除')))
+          h(ChannelMenu, {
+            route: route,
+            ch: ch,
+            index: index,
+            last: index === keys.length - 1,
+            onEdit: props.onEdit,
+            onMove: function (delta) { move(index, delta) },
+            onChannel: props.onChannel,
+          }))
       }))
 
       var foot = null
@@ -1340,7 +1396,10 @@ window.__ModuleLoader__.load({
           + (off > 0 ? ' · 禁用 ' + off : ''))
         : null
 
-      return h('div', { className: S.route + (route.collapsed === true ? ' mr-folded' : '') },
+      return h('div', {
+        className: S.route + (route.collapsed === true ? ' mr-folded' : ''),
+        'data-problem': props.problem === true ? '1' : '0',
+      },
         head, meta, route.collapsed === true ? null : list,
         route.collapsed === true ? null : addRow,
         route.collapsed === true ? folded : foot)
@@ -1372,7 +1431,9 @@ window.__ModuleLoader__.load({
       // Bulk selection: keys, not row objects, so a poll that rebuilds the list
       // cannot leave a stale card ticked while the channel is gone.
       var [chosen, setChosen] = useState([])
-      var [onlyProblems, setOnlyProblems] = useState(false)
+      // Which slice of the list is on screen: null = everything, 'any' = every
+      // route with at least one problem, otherwise one specific kind.
+      var [focus, setFocus] = useState(null)
       var [density, setDensity] = useState(function () {
         try {
           return window.localStorage.getItem('joint-picker.density') === 'compact' ? 'compact' : 'cozy'
@@ -1388,6 +1449,20 @@ window.__ModuleLoader__.load({
           // A blocked localStorage only costs the next session's default.
         }
       }
+
+      // A filter that leaves the damage below the fold is a filter you cannot
+      // use: after the list re-renders, bring the first hit into view.
+      useEffect(function () {
+        if (focus === null) return undefined
+        var timer = setTimeout(function () {
+          if (typeof document === 'undefined') return
+          var first = document.querySelector('.mr-route[data-problem="1"]')
+          if (first && typeof first.scrollIntoView === 'function') {
+            first.scrollIntoView({ block: 'nearest' })
+          }
+        }, 80)
+        return function () { clearTimeout(timer) }
+      }, [focus])
       var fileInput = useRef(null)
 
       /** The channel catalog is only needed once somebody opens an "add" row. */
@@ -1662,18 +1737,45 @@ window.__ModuleLoader__.load({
       var autoProbe = Object.assign({ enabled: true, intervalMs: 1800000, autoDisable: true },
         opts.autoProbe === undefined ? {} : opts.autoProbe)
       var routes = sortRoutes(state.routes)
-      var shown = filterRoutes(routes, needle || '')
-      var problemOf = function (route) {
+      // One pass turns every route into the set of things wrong with it, so the
+      // strip, the filter and the badge all read the same numbers.
+      var tagsOf = function (route) {
         var list = route.channels || []
-        var bad = 0
+        var tags = []
+        var cool = 0
+        var dead = 0
+        var off = 0
         for (var pi = 0; pi < list.length; pi += 1) {
-          if (list[pi].disabled === true || list[pi].live === false) bad += 1
-          else if (list[pi].fault) bad += 1
+          var ch = list[pi]
+          if (ch.disabled === true) off += 1
+          if (ch.fault) {
+            if (typeof ch.fault.retryInMs === 'number' && ch.fault.retryInMs > 0) cool += 1
+            else dead += 1
+          } else if (ch.live === false) dead += 1
         }
-        return route.hidden === true || list.length === 0 || bad > 0
+        if (cool > 0) tags.push('cooling')
+        if (dead > 0) tags.push('dead')
+        if (off > 0) tags.push('off')
+        if (route.hidden === true) tags.push('hidden')
+        if (list.length === 0) tags.push('empty')
+        return tags
       }
+      var tagMap = {}
+      var tally = { cooling: 0, dead: 0, off: 0, hidden: 0, empty: 0 }
+      for (var ti = 0; ti < routes.length; ti += 1) {
+        var tags = tagsOf(routes[ti])
+        tagMap[routes[ti].id] = tags
+        for (var tj = 0; tj < tags.length; tj += 1) tally[tags[tj]] += 1
+      }
+      var problemOf = function (route) { return (tagMap[route.id] || []).length > 0 }
       var problemCount = routes.filter(problemOf).length
-      if (onlyProblems) shown = shown.filter(problemOf)
+      var shown = filterRoutes(routes, needle || '')
+      if (focus !== null) {
+        shown = shown.filter(function (route) {
+          var own = tagMap[route.id] || []
+          return focus === 'any' ? own.length > 0 : own.indexOf(focus) >= 0
+        })
+      }
       var stat = counts(routes)
       var cooling = coolingCount(routes)
       var sweep = state.sweep || { running: false, done: 0, total: 0 }
@@ -1702,8 +1804,8 @@ window.__ModuleLoader__.load({
             className: 'mr-stat mr-stat-btn',
             type: 'button',
             disabled: cooling === 0,
-            title: cooling === 0 ? '没有冷却中的通道' : '只看有问题的路由',
-            onClick: function () { setOnlyProblems(true) },
+            title: cooling === 0 ? '没有冷却中的通道' : '只看冷却中的通道',
+            onClick: function () { setFocus(focus === 'cooling' ? null : 'cooling') },
           },
           h('b', null, String(cooling)),
           h('span', null, '冷却数')),
@@ -1711,8 +1813,8 @@ window.__ModuleLoader__.load({
             className: 'mr-stat mr-stat-btn' + (invalid.length > 0 ? ' mr-stat-bad' : ''),
             type: 'button',
             disabled: invalid.length === 0,
-            title: invalid.length === 0 ? '还没有失效通道' : '只看有问题的路由',
-            onClick: function () { setOnlyProblems(true) },
+            title: invalid.length === 0 ? '还没有失效通道' : '只看含失效通道的路由',
+            onClick: function () { setFocus(focus === 'dead' ? null : 'dead') },
           },
           h('b', null, String(invalid.length)),
           h('span', null, '失效')),
@@ -1858,10 +1960,10 @@ window.__ModuleLoader__.load({
             h('span', null, '只影响本机显示，不写进 routes.json')),
           h('div', { className: S.crow },
             h(Check, {
-              checked: onlyProblems === true,
+              checked: focus !== null,
               label: '只看有问题的路由' + (problemCount > 0 ? '（' + problemCount + '）' : ''),
               title: '冷却中、有故障记录、含禁用通道、或在 picker 里隐藏的路由',
-              onChange: function (v) { setOnlyProblems(v) },
+              onChange: function (v) { setFocus(v ? 'any' : null) },
             }),
             h(Segmented, {
               label: '列表密度',
@@ -1872,9 +1974,9 @@ window.__ModuleLoader__.load({
                 { value: 'compact', label: '紧凑', title: '同一屏多显示约三分之一，通道行更贴' },
               ],
             }),
-            onlyProblems
+            focus !== null
               ? h('span', { className: 'mr-meta-txt' },
-                '已滤掉 ' + Math.max(0, routes.length - shown.length) + ' 条正常路由')
+                '已滤掉 ' + Math.max(0, routes.length - shown.length) + ' 条')
               : null)),
         h('div', { className: S.cgroup },
           h('div', { className: S.ctitle },
@@ -1951,7 +2053,9 @@ window.__ModuleLoader__.load({
             : '没有匹配「' + (needle || '') + '」的路由。换个关键词，或者清掉筛选。'),
           none
             ? h(Button, { variant: 'primary', onClick: function () { setFormOpen(true) } }, '新建路由')
-            : h(Button, { onClick: function () { setNeedle(null) } }, '清除筛选'))
+            : h(Button, {
+              onClick: function () { setNeedle(null); setFocus(null) },
+            }, '清除筛选'))
       } else {
         body = h('div', { className: S.routes }, shown.map(function (route) {
           return h(RouteCard, {
@@ -1971,6 +2075,7 @@ window.__ModuleLoader__.load({
             onNeedCatalog: loadCatalog,
             selected: chosenMap,
             onSelect: onSelect,
+            problem: problemOf(route),
           })
         }))
       }
@@ -1993,6 +2098,38 @@ window.__ModuleLoader__.load({
               onClick: function () { return onEnableOne(key) },
             }, '启用'))
         })))
+
+      // Cross-route tally: "where is the damage" answered before a single card
+      // is read. A chip filters, and the effect above jumps to the first hit.
+      var chip = function (kind, text, count, bad) {
+        return h('button', {
+          key: kind,
+          type: 'button',
+          className: 'mr-chip' + (bad === true ? ' mr-chip-bad' : '')
+            + (focus === kind ? ' mr-chip-on' : ''),
+          title: '只看' + text + '的路由',
+          onClick: function () { setFocus(focus === kind ? null : kind) },
+        }, h('b', null, String(count)), h('span', null, ' 条' + text))
+      }
+      var chipList = []
+      if (tally.cooling > 0) chipList.push(chip('cooling', '冷却中', tally.cooling, false))
+      if (tally.dead > 0) chipList.push(chip('dead', '含失效通道', tally.dead, true))
+      if (tally.off > 0) chipList.push(chip('off', '含禁用通道', tally.off, false))
+      if (tally.hidden > 0) chipList.push(chip('hidden', '在 picker 里隐藏', tally.hidden, false))
+      if (tally.empty > 0) chipList.push(chip('empty', '空链', tally.empty, false))
+      var problemStrip = chipList.length === 0 ? null : h('div', { className: 'mr-report' },
+        h('span', { className: 'mr-report-t' },
+          h(Icon, { name: 'alert', size: 13 }),
+          h('span', null, '问题清单')),
+        h('div', { className: 'mr-report-chips' }, chipList),
+        focus !== null
+          ? h('button', {
+            type: 'button',
+            className: 'mr-report-clear',
+            title: '显示全部路由',
+            onClick: function () { setFocus(null) },
+          }, '清除筛选')
+          : null)
 
       var dialogNode = null
       if (dlg !== null) {
@@ -2050,6 +2187,7 @@ window.__ModuleLoader__.load({
             })
             : null,
           controls,
+          problemStrip,
           bulkBar,
           body,
           globalOff),
@@ -2283,7 +2421,41 @@ window.__ModuleLoader__.load({
       '.mr-ch.mr-over{border-color:var(--mr-accent);box-shadow:inset 0 0 0 1px var(--mr-accent)}',
       '.mr-chmain{grid-area:key;display:flex;align-items:baseline;gap:2px 8px;flex-wrap:wrap;min-width:0}',
       '.mr-chstate{grid-area:state;display:flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0;justify-self:end}',
-      '.mr-chacts{grid-area:acts;display:flex;align-items:center;justify-content:flex-end;gap:2px;flex-wrap:wrap}',
+      '.mr-chacts{grid-area:acts;position:relative;display:flex;align-items:center;justify-content:flex-end;gap:2px;flex-wrap:wrap}',
+      // Two controls per row instead of five: the toggle stays reachable and
+      // everything else hides behind the menu.
+      '.mr-more{appearance:none;border:1px solid transparent;border-radius:6px;background:transparent;',
+      '  color:var(--mr-fg3);font:inherit;font-size:15px;line-height:1;letter-spacing:1px;padding:2px 5px;cursor:pointer;',
+      '  transition:background .12s,border-color .12s,color .12s}',
+      '.mr-more:hover{border-color:var(--mr-line);background:var(--mr-surface);color:var(--mr-fg)}',
+      '.mr-more-on{border-color:var(--mr-accent);background:var(--mr-accent-soft);color:var(--mr-accent)}',
+      '.mr-menu{position:absolute;right:0;top:calc(100% + 5px);z-index:30;display:flex;flex-direction:column;',
+      '  min-width:142px;padding:5px;border:1px solid var(--mr-line2);border-radius:8px;',
+      '  background:var(--mr-solid);box-shadow:0 14px 30px -12px rgba(0,0,0,.3);isolation:isolate}',
+      '.mr-mitem{appearance:none;border:0;border-radius:5px;background:transparent;color:var(--mr-fg);',
+      '  font:inherit;font-size:12.5px;line-height:1.3;text-align:left;padding:6px 8px;cursor:pointer;',
+      '  white-space:nowrap}',
+      '.mr-mitem:hover:enabled{background:var(--mr-accent-soft);color:var(--mr-accent)}',
+      '.mr-mitem:disabled{color:var(--mr-fg3);cursor:default;opacity:.55}',
+      '.mr-mitem-danger{color:var(--mr-bad)}',
+      '.mr-mitem-danger:hover:enabled{background:rgba(185,28,28,.12);color:var(--mr-bad)}',
+      // Problem strip: one line above the list, click to narrow.
+      '.mr-report{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 11px;',
+      '  border:1px solid var(--mr-line);border-radius:9px;background:var(--mr-surface)}',
+      '.mr-report-t{display:inline-flex;align-items:center;gap:5px;color:var(--mr-fg3);font-size:12px;',
+      '  font-weight:600;letter-spacing:.02em;white-space:nowrap}',
+      '.mr-report-chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}',
+      '.mr-chip{appearance:none;border:1px solid var(--mr-line);border-radius:999px;background:transparent;',
+      '  color:var(--mr-fg);font:inherit;font-size:12px;line-height:1;padding:4px 9px;cursor:pointer;',
+      '  display:inline-flex;align-items:baseline;gap:3px;max-width:100%;white-space:nowrap}',
+      '.mr-chip b{font-weight:650;font-variant-numeric:tabular-nums}',
+      '.mr-chip:hover{border-color:var(--mr-accent);color:var(--mr-accent)}',
+      '.mr-chip-on{border-color:var(--mr-accent);background:var(--mr-accent-soft);color:var(--mr-accent);font-weight:600}',
+      '.mr-chip-bad{border-color:rgba(185,28,28,.42);color:var(--mr-bad)}',
+      '.mr-chip-bad.mr-chip-on{background:rgba(185,28,28,.12);border-color:var(--mr-bad)}',
+      '.mr-report-clear{appearance:none;border:0;background:transparent;color:var(--mr-fg3);font:inherit;margin-left:auto;',
+      '  font-size:12px;padding:3px 4px;cursor:pointer;text-decoration:underline;text-underline-offset:3px}',
+      '.mr-report-clear:hover{color:var(--mr-accent)}',
       /* 键名一行截断，绝不逐字换行：窄宽下 overflow-wrap:anywhere 会把 key 拆成字母塔 */
       '.mr-key{font-family:var(--mr-mono);font-size:12.5px;line-height:1.5;min-width:0;max-width:100%;',
       'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--mr-fg)}',
@@ -2596,6 +2768,7 @@ window.__ModuleLoader__.load({
         PolicyDialog: PolicyDialog,
         MergeDialog: MergeDialog,
         RestoreDialog: RestoreDialog,
+        RouterPanel: RouterPanel,
         apiBase: API_BASE,
         panelId: PANEL_ID,
       },

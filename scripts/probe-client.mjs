@@ -370,6 +370,30 @@ assert.ok(/\.mr-compact \.mr-route\{/.test(flatCss), 'a compact density exists')
 assert.ok(source.includes('只看有问题的路由') && source.includes('problemOf'), 'problem-only filter is wired');
 ok.push('Layout: named grid cells, no mid-token wrap, card-scoped breakpoints, compact density');
 
+/* 五个按钮换成「一个开关 + 一个菜单」：行内只留最常按的那个，其余收进菜单，
+   否则窄宽下 buttons 换行，行高三行。菜单必须真的包含那四件事。 */
+assert.ok(source.includes('function ChannelMenu'), 'row actions live in one component');
+assert.ok(/className:\s*'mr-more/.test(source), 'the menu trigger exists');
+for (const label of ['档位设定', '上移', '下移', '从路由中删除']) {
+  assert.ok(source.includes(label), `the menu carries ${label}`);
+}
+assert.ok(!/'\u6863\u4f4d'\)/.test(source.slice(source.indexOf('function ChannelMenu'), source.indexOf('function RouteCard'))),
+  'the policy button no longer sits inline');
+assert.ok(flatCss.includes('.mr-menu{position:absolute'), 'the menu is positioned, not a flow block');
+assert.ok(flatCss.includes('.mr-mitem:disabled'), 'disabled moves are visibly disabled');
+ok.push('Row menu: toggle inline, 档位/排序/删除 behind ⋯');
+
+/* 问题清单：一眼看到坏在哪，点一下就只剩那一类，并跳到第一条。 */
+for (const kind of ["'cooling'", "'dead'", "'off'", "'hidden'", "'empty'"]) {
+  assert.ok(source.includes(kind), `the tally tracks ${kind}`);
+}
+assert.ok(source.includes("className: 'mr-report'"), 'the strip renders above the list');
+assert.ok(source.includes("'data-problem'"), 'cards carry a marker the jump can find');
+assert.ok(source.includes('scrollIntoView'), 'clicking a chip scrolls to the first hit');
+assert.ok(flatCss.includes('.mr-chip-on'), 'the active chip is visually marked');
+assert.ok(!source.includes('setOnlyProblems'), 'the old boolean filter is gone, leaving one source of truth');
+ok.push('Problem strip: cross-route tally, one-click filter, jump to first hit');
+
 console.log('\n  probe-client: ' + ok.length + ' checks passed\n');
 for (const line of ok) console.log('  ✓ ' + line);
 console.log('');
