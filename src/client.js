@@ -1094,7 +1094,7 @@ window.__ModuleLoader__.load({
           'aria-expanded': route.collapsed === true ? 'false' : 'true',
           onClick: function () { props.onCollapse(route.id, route.collapsed !== true) },
         }, route.collapsed === true ? '▸' : '▾'),
-        h('span', { className: S.id }, route.id),
+        h('span', { className: S.id, title: route.id }, route.id),
         h(Pill, { tone: status.tone }, status.text),
         route.hidden ? h(Pill, { tone: 'muted' }, 'picker 里隐藏') : null,
         h('span', { className: S.ractions },
@@ -1246,7 +1246,7 @@ window.__ModuleLoader__.load({
             onDragStart: function (ev) { ev.preventDefault(); ev.stopPropagation() },
           }),
           h('span', { className: S.chmain },
-            h('span', { className: S.key }, ch.key),
+            h('span', { className: S.key, title: ch.key }, ch.key),
             h('span', { className: S.eff }, effortLabel(ch.efforts)),
             route.channelPolicy && route.channelPolicy[ch.key]
               ? h('span', {
@@ -1372,6 +1372,22 @@ window.__ModuleLoader__.load({
       // Bulk selection: keys, not row objects, so a poll that rebuilds the list
       // cannot leave a stale card ticked while the channel is gone.
       var [chosen, setChosen] = useState([])
+      var [onlyProblems, setOnlyProblems] = useState(false)
+      var [density, setDensity] = useState(function () {
+        try {
+          return window.localStorage.getItem('joint-picker.density') === 'compact' ? 'compact' : 'cozy'
+        } catch (err) {
+          return 'cozy'
+        }
+      })
+      var pickDensity = function (next) {
+        setDensity(next)
+        try {
+          window.localStorage.setItem('joint-picker.density', next)
+        } catch (err) {
+          // A blocked localStorage only costs the next session's default.
+        }
+      }
       var fileInput = useRef(null)
 
       /** The channel catalog is only needed once somebody opens an "add" row. */
@@ -1613,7 +1629,7 @@ window.__ModuleLoader__.load({
       }
 
       if (store.loading && state === null) {
-        return h('div', { className: S.panel },
+        return h('div', { className: S.panel + (density === 'compact' ? ' mr-compact' : '') },
           h('div', { className: S.page },
             h('div', { className: S.hero },
               h('div', { className: S.mark }, h(Icon, { name: 'ladder', size: 18 })),
@@ -1629,7 +1645,7 @@ window.__ModuleLoader__.load({
         var cut = raw.indexOf(': ')
         var code = cut > 0 ? raw.slice(0, cut) : 'READ_FAILED'
         var message = cut > 0 ? raw.slice(cut + 2) : raw
-        return h('div', { className: S.panel },
+        return h('div', { className: S.panel + (density === 'compact' ? ' mr-compact' : '') },
           h('div', { className: S.page },
             h('div', { className: S.err, role: 'alert' },
               h('div', { className: 'mr-err-head' },
@@ -1647,6 +1663,17 @@ window.__ModuleLoader__.load({
         opts.autoProbe === undefined ? {} : opts.autoProbe)
       var routes = sortRoutes(state.routes)
       var shown = filterRoutes(routes, needle || '')
+      var problemOf = function (route) {
+        var list = route.channels || []
+        var bad = 0
+        for (var pi = 0; pi < list.length; pi += 1) {
+          if (list[pi].disabled === true || list[pi].live === false) bad += 1
+          else if (list[pi].fault) bad += 1
+        }
+        return route.hidden === true || list.length === 0 || bad > 0
+      }
+      var problemCount = routes.filter(problemOf).length
+      if (onlyProblems) shown = shown.filter(problemOf)
       var stat = counts(routes)
       var cooling = coolingCount(routes)
       var sweep = state.sweep || { running: false, done: 0, total: 0 }
@@ -1815,6 +1842,30 @@ window.__ModuleLoader__.load({
             }))),
         h('div', { className: S.cgroup },
           h('div', { className: S.ctitle },
+            h('b', null, '视图'),
+            h('span', null, '只影响本机显示，不写进 routes.json')),
+          h('div', { className: S.crow },
+            h(Check, {
+              checked: onlyProblems === true,
+              label: '只看有问题的路由' + (problemCount > 0 ? '（' + problemCount + '）' : ''),
+              title: '冷却中、有故障记录、含禁用通道、或在 picker 里隐藏的路由',
+              onChange: function (v) { setOnlyProblems(v) },
+            }),
+            h(Segmented, {
+              label: '列表密度',
+              value: density,
+              onPick: pickDensity,
+              options: [
+                { value: 'cozy', label: '舒适', title: '默认行高与留白' },
+                { value: 'compact', label: '紧凑', title: '同一屏多显示约三分之一，通道行更贴' },
+              ],
+            }),
+            onlyProblems
+              ? h('span', { className: 'mr-meta-txt' },
+                '已滤掉 ' + Math.max(0, routes.length - shown.length) + ' 条正常路由')
+              : null)),
+        h('div', { className: S.cgroup },
+          h('div', { className: S.ctitle },
             h('b', null, '健康检查'),
             h('span', null, '定时直连探测每条通道，判定失效的可自动禁用或一键清理')),
           h('div', { className: S.crow },
@@ -1975,7 +2026,7 @@ window.__ModuleLoader__.load({
         })
       }
 
-      return h('div', { className: S.panel },
+      return h('div', { className: S.panel + (density === 'compact' ? ' mr-compact' : '') },
         h('div', { className: S.page },
           hero,
           formOpen
@@ -2079,7 +2130,7 @@ window.__ModuleLoader__.load({
       '}',
       '.mr-panel *{box-sizing:border-box}',
       '.mr-scrim *{box-sizing:border-box}',
-      '.mr-page{display:flex;flex-direction:column;gap:14px;min-width:0;container-type:inline-size}',
+      '.mr-page{display:flex;flex-direction:column;gap:14px;min-width:0;container:page / inline-size}',
       '.mr-spacer{flex:1 1 auto;min-width:8px}',
       '.mr-ico{display:block;flex:none}',
       '.mr-mono{font-family:var(--mr-mono)}',
@@ -2172,7 +2223,7 @@ window.__ModuleLoader__.load({
       '.mr-routes{display:flex;flex-direction:column;gap:10px}',
       '.mr-route{display:flex;flex-direction:column;gap:8px;padding:12px 13px 13px;',
       'border-radius:var(--mr-radius-lg);border:1px solid var(--mr-line);background:var(--mr-surface);',
-      'box-shadow:var(--mr-e1);container-type:inline-size;',
+      'box-shadow:var(--mr-e1);container:route / inline-size;',
       'transition:border-color .16s ease,box-shadow .16s ease}',
       '.mr-route:hover{border-color:var(--mr-line2);box-shadow:var(--mr-e2)}',
       '.mr-rhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
@@ -2186,7 +2237,7 @@ window.__ModuleLoader__.load({
       '.mr-stat-bad span{color:var(--mr-bad)}',
       '.mr-interval{flex:none;width:auto;min-width:96px}',
       '.mr-id{font-family:var(--mr-mono);font-size:13px;font-weight:650;letter-spacing:.01em;',
-      'min-width:0;overflow-wrap:anywhere}',
+      'min-width:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.mr-ractions{display:flex;align-items:center;gap:4px;margin-left:auto;flex:none}',
       '.mr-rmeta{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap}',
       '.mr-meta-txt{font-size:11.5px;line-height:1.6;color:var(--mr-fg2);min-width:0;overflow-wrap:anywhere}',
@@ -2194,9 +2245,11 @@ window.__ModuleLoader__.load({
 
       /* ── 链行：22px | minmax(0,1fr) | auto，序号圆点兼拖拽把手，左侧贯穿竖线 ── */
       '.mr-chain{position:relative;list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}',
-      '.mr-chain::before{content:"";position:absolute;left:11px;top:12px;bottom:12px;width:1px;',
+      '.mr-chain::before{content:"";position:absolute;left:11px;top:0;bottom:0;width:1px;',
       'background:var(--mr-line2);pointer-events:none}',
-      '.mr-ch{position:relative;display:grid;grid-template-columns:22px minmax(0,1fr) minmax(0,auto) auto;',
+      '.mr-ch{position:relative;display:grid;',
+      'grid-template-columns:22px 14px minmax(120px,1fr) minmax(0,auto) auto;',
+      'grid-template-areas:"idx pick key state acts";',
       'align-items:center;gap:0 10px;padding:5px 8px 5px 0;border-radius:var(--mr-radius);',
       'border:1px solid transparent;background:transparent;',
       'transition:background-color .12s ease,border-color .12s ease}',
@@ -2212,14 +2265,15 @@ window.__ModuleLoader__.load({
       '.mr-ch:first-child .mr-idx{border-color:var(--mr-accent);color:var(--mr-accent)}',
       '.mr-ch.mr-drag{opacity:.45}',
       '.mr-ch.mr-over{border-color:var(--mr-accent);box-shadow:inset 0 0 0 1px var(--mr-accent)}',
-      '.mr-chmain{display:flex;align-items:baseline;gap:2px 8px;flex-wrap:wrap;min-width:0}',
-      '.mr-key{font-family:var(--mr-mono);font-size:12.5px;line-height:1.5;min-width:0;',
-      'overflow-wrap:anywhere;color:var(--mr-fg)}',
+      '.mr-chmain{grid-area:key;display:flex;align-items:baseline;gap:2px 8px;flex-wrap:wrap;min-width:0}',
+      '.mr-chstate{grid-area:state;display:flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0;justify-self:end}',
+      '.mr-chacts{grid-area:acts;display:flex;align-items:center;justify-content:flex-end;gap:2px;flex-wrap:wrap}',
+      /* 键名一行截断，绝不逐字换行：窄宽下 overflow-wrap:anywhere 会把 key 拆成字母塔 */
+      '.mr-key{font-family:var(--mr-mono);font-size:12.5px;line-height:1.5;min-width:0;max-width:100%;',
+      'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--mr-fg)}',
       '.mr-ch:first-child .mr-key{font-weight:600}',
       '.mr-ch.mr-cool .mr-key{color:var(--mr-fg2)}',
       '.mr-eff{font-size:11px;line-height:1.5;color:var(--mr-fg2);min-width:0;overflow-wrap:anywhere}',
-      '.mr-chstate{display:flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0;justify-self:end}',
-      '.mr-chacts{display:flex;align-items:center;justify-content:flex-end;gap:2px;flex-wrap:wrap}',
       '.mr-ch.mr-off{opacity:.66}',
       '.mr-ch.mr-off .mr-key{text-decoration:line-through}',
       '.mr-ch.mr-off .mr-idx{border-style:dashed}',
@@ -2250,6 +2304,12 @@ window.__ModuleLoader__.load({
       '.mr-err-actions{display:flex;gap:8px}',
 
       /* ── Toast：fixed 右下角，不顶开页面；同样 portal 到 body，否则会被设置弹窗裁掉 ── */
+      /* 紧凑密度：只收紧留白，不动字号（字号再小就看不清了） */
+      '.mr-compact .mr-routes{gap:7px}',
+      '.mr-compact .mr-route{padding:9px 11px 10px;gap:6px}',
+      '.mr-compact .mr-ch{padding:3px 8px 3px 0}',
+      '.mr-compact .mr-cgroup{padding:9px 12px;gap:6px}',
+      '.mr-compact .mr-foot{padding-top:6px}',
       '.mr-toast{position:fixed;right:16px;bottom:16px;z-index:1400;display:flex;align-items:flex-start;gap:8px;',
       'max-width:min(420px,calc(100vw - 32px));padding:9px 12px;border-radius:10px;',
       'border:1px solid var(--mr-line2);background:var(--mr-solid);box-shadow:var(--mr-e2);',
@@ -2285,7 +2345,8 @@ window.__ModuleLoader__.load({
       'background:var(--dsw-alias-scrollbar-hover-l2,rgba(127,127,127,.46));background-clip:content-box}',
 
       /* ── 窄宽：容器查询优先（面板窄不窄，看的是面板本身，不是视口） ── */
-      '@container (max-width:560px){',
+      /* 面板级窄宽：量的是 .mr-page，不是视口（设置弹窗在 1920 屏上也只有 ~500px） */
+      '@container page (max-width:560px){',
       '.mr-hero{gap:10px}',
       '.mr-stats{order:3;flex:1 1 100%}',
       '.mr-stat{flex:1 1 0;min-width:0}',
@@ -2294,8 +2355,15 @@ window.__ModuleLoader__.load({
       '.mr-crow{align-items:flex-start}',
       '.mr-search{flex:1 1 100%}',
       '.mr-ractions{margin-left:0;flex:1 1 100%}',
-      '.mr-chstate{flex-wrap:wrap;row-gap:4px}',
-      '.mr-chstate .mr-pill{white-space:normal;text-align:right}',
+      '}',
+      /* 卡片级窄宽：量的是 .mr-route，链行在这里改成两行，键名独占一行 */
+      '@container route (max-width:520px){',
+      '.mr-ch{grid-template-columns:22px 14px minmax(0,1fr) auto;',
+      'grid-template-areas:"idx pick key key" "idx pick state acts";row-gap:4px;padding:6px 8px 6px 0}',
+      '.mr-idx{grid-area:idx;align-self:start;margin-top:2px}',
+      '.mr-pick{grid-area:pick;align-self:start;margin-top:5px}',
+      '.mr-chstate{grid-area:state;justify-self:start;justify-content:flex-start;flex-wrap:wrap;row-gap:3px}',
+      '.mr-eff{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}',
       '}',
 
       /* 元行里的「对外档位」是个按钮：看起来像 pill，点开是编辑器。 */
@@ -2343,7 +2411,7 @@ window.__ModuleLoader__.load({
       'color:var(--mr-fg2);font-size:11px;line-height:1.6;text-align:center}',
       '.mr-snapat{flex:none;color:var(--mr-fg1);font-variant-numeric:tabular-nums}',
       '.mr-snapsz{flex:none;color:var(--mr-fg3);font-variant-numeric:tabular-nums}',
-      '.mr-pick{margin:0;flex:0 0 auto;accent-color:var(--mr-accent);cursor:pointer}',
+      '.mr-pick{grid-area:pick;margin:0;flex:0 0 auto;width:13px;height:13px;accent-color:var(--mr-accent);cursor:pointer}',
       '.mr-bulk{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;',
       '  border:1px solid var(--mr-line2);background:var(--mr-accent-soft);border-radius:10px}',
       '.mr-bulk-n{font-size:12px;font-weight:600;color:var(--mr-fg)}',
@@ -2354,7 +2422,7 @@ window.__ModuleLoader__.load({
       '.mr-gchips{display:flex;flex-wrap:wrap;gap:6px}',
       '.mr-gchip{display:inline-flex;align-items:center;gap:6px;padding:2px 4px 2px 8px;',
       '  border:1px solid var(--mr-line);border-radius:999px;background:var(--mr-bg1)}',
-      '.mr-gkey{font-size:11px;color:var(--mr-fg2);font-family:var(--mr-mono)}',
+      '.mr-gkey{font-size:11px;color:var(--mr-fg2);font-family:var(--mr-mono);min-width:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.mr-warnbox{padding:10px 12px;border:1px solid var(--mr-warn-line,var(--mr-line));border-radius:10px;',
       'background:var(--mr-warn-soft,rgba(214,158,46,.1));color:var(--mr-fg2);font-size:12px;line-height:1.6}',
 

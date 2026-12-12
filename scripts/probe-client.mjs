@@ -356,6 +356,20 @@ assert.ok(
 );
 ok.push('Server: collapse + health endpoints exist behind the same loopback gate');
 
+/* 通道行是 5 个子元素（序号 / 勾选框 / key / 状态 / 操作）：每一格都要有名字，
+   否则多出来的那个会落进隐式列，按钮就竖着排。窄宽要换行，不要挤。 */
+const flatCss = source.replace(/'\s*,\s*\n\s*'/g, '');
+assert.ok(flatCss.includes('grid-template-areas:"idx pick key state acts"'), 'the chain grid names the checkbox cell');
+assert.ok(flatCss.includes('grid-template-areas:"idx pick key key" "idx pick state acts"'), 'narrow rows reflow to two lines');
+assert.ok(/\.mr-key\{[^}]*white-space:nowrap/.test(flatCss), 'a key stays on one line');
+assert.ok(/\.mr-key\{[^}]*text-overflow:ellipsis/.test(flatCss), 'a long key truncates with a tooltip');
+assert.ok(/\.mr-id\{[^}]*text-overflow:ellipsis/.test(flatCss), 'the route id truncates the same way');
+assert.ok(/@container route \(max-width:\d+px\)/.test(flatCss), 'chain rules measure the card, not the viewport');
+assert.ok(/container:route \/ inline-size/.test(flatCss) && /container:page \/ inline-size/.test(flatCss), 'both containers are named');
+assert.ok(/\.mr-compact \.mr-route\{/.test(flatCss), 'a compact density exists');
+assert.ok(source.includes('只看有问题的路由') && source.includes('problemOf'), 'problem-only filter is wired');
+ok.push('Layout: named grid cells, no mid-token wrap, card-scoped breakpoints, compact density');
+
 console.log('\n  probe-client: ' + ok.length + ' checks passed\n');
 for (const line of ok) console.log('  ✓ ' + line);
 console.log('');
